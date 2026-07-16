@@ -1,0 +1,14 @@
+# code/jira/ 为运行时工作区:含密钥配置(jira_config.ini)、CSV 数据、日志、
+# 脚本工作副本(app_test)与一次性运维脚本(operation)--不纳入版本控制。
+code/jira/
+
+# 邮件样本(含真实敏感邮件内容)
+code/mail/
+
+# 本地 Agent / 工具状态(不入库)
+.aamm/
+.serena/
+
+# Python 缓存
+__pycache__/
+*.py[cod]
