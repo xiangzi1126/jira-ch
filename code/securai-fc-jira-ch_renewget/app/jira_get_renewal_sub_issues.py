@@ -121,7 +121,7 @@ def get_jira_subtasks():
             # 构造子任务查询JQL
             jql = f"parent = {parent_key}"
             # 指定要查询的字段（子任务Key + 自定义字段）
-            fields = "key,customfield_10813,customfield_10487,customfield_10500"
+            fields = "key,customfield_10813,customfield_10487,customfield_10500,customfield_11170"
             params = {
                 "jql": jql,
                 "fields": fields,
@@ -150,6 +150,9 @@ def get_jira_subtasks():
                 renewal_duration = subtask["fields"].get("customfield_10813") or ""  # 续费时长（月）
                 id_value = subtask["fields"].get("customfield_10487") or ""  # ID
                 expire_time = subtask["fields"].get("customfield_10500") or ""  # 到期时间
+                renewal_method_raw = subtask["fields"].get("customfield_11170") or ""  # 续费方式
+                # 兼容选择字段返回的 {"value": "..."} 结构
+                renewal_method = renewal_method_raw.get("value", "") if isinstance(renewal_method_raw, dict) else renewal_method_raw
 
                 # 格式化到期时间（如果是Jira的日期格式，保留原样）
                 if isinstance(expire_time, dict):
@@ -160,7 +163,8 @@ def get_jira_subtasks():
                     "PARENT_KEY": parent_key,
                     "续费时长（月）": renewal_duration,
                     "ID": id_value,
-                    "到期时间": expire_time
+                    "到期时间": expire_time,
+                    "续费方式": renewal_method
                 })
                 total_subtasks += 1
 
@@ -188,7 +192,7 @@ def get_jira_subtasks():
             # 覆盖写入CSV
             with open(output_csv_path, 'w', newline='', encoding='utf-8') as f:
                 # 定义CSV表头
-                headers = ['Issue Key', 'PARENT_KEY', '续费时长（月）', 'ID', '到期时间']
+                headers = ['Issue Key', 'PARENT_KEY', '续费时长（月）', 'ID', '到期时间', '续费方式']
                 writer = csv.DictWriter(f, fieldnames=headers)
                 writer.writeheader()
                 writer.writerows(all_subtasks)

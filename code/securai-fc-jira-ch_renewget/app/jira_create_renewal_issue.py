@@ -16,6 +16,30 @@ def clean_json_value(value):
     return str(value).strip()
 
 
+def calc_renewal_duration(end_time_str):
+    """
+    根据资源到期时间计算续费时长（月）：
+    - 到期时间 < 28天 -> 1
+    - 到期时间 > 320天 -> 12
+    - 其余情况（含解析失败/为空）-> None（留空，不传该字段）
+    """
+    if not end_time_str:
+        return None
+    try:
+        # 兼容阿里云 ISO 8601 格式，如 '2026-06-09T00:00:00Z'
+        clean_time_str = end_time_str.replace('Z', '').replace('T', ' ')[:19]
+        end_time_dt = datetime.strptime(clean_time_str, '%Y-%m-%d %H:%M:%S')
+    except (ValueError, TypeError):
+        return None
+
+    days_remaining = (end_time_dt - datetime.now()).days
+    if days_remaining < 28:
+        return 1
+    if days_remaining > 320:
+        return 12
+    return None
+
+
 def init_logger():
     """初始化日志配置（与之前脚本风格一致）"""
     current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -255,8 +279,8 @@ class JiraRenewalDataLoader:
 
         # 3. 数据清洗
         self.logger.info("开始数据清洗（处理空值、去重、格式化）")
-        # 确保新增的字段（产品代码、产品类型、地域）即使为空也有默认值
-        for col in ['产品代码', '产品类型', '地域']:
+        # 确保新增的字段（产品代码、产品类型、地域、续费方式）即使为空也有默认值
+        for col in ['产品代码', '产品类型', '地域', '续费方式']:
             if col not in final_df.columns:
                 final_df[col] = ""
         final_df['标签'] = final_df['标签'].fillna("").astype(str).str.strip()
@@ -431,6 +455,9 @@ class JiraRenewalMain:
                     self.logger.error(f"   └── ❌ 父任务ID不存在，跳过子任务创建：{sub_summary}")
                     continue
 
+                # 计算续费时长（月）：到期<28天填1，>320天填12，其余留空
+                renewal_duration = calc_renewal_duration(clean_json_value(row['资源到期时间']))
+
                 # 不存在则创建子任务
                 self.logger.debug(f"创建子任务：{sub_summary}")
                 sub_payload = {
@@ -448,9 +475,14 @@ class JiraRenewalMain:
                         # 核心修改3：customfield_10485改为customfield_10920，值为产品类型
                         "customfield_10920": clean_json_value(row['产品类型']),
                         # 核心修改4：customfield_10488的值改为地域（原资源所在地域）
-                        "customfield_10488": clean_json_value(row['地域'])
+                        "customfield_10488": clean_json_value(row['地域']),
+                        # 新增：customfield_11170（续费方式：自动续费/手动续费/不续费）
+                        "customfield_11170": clean_json_value(row['续费方式'])
                     }
                 }
+                # 续费时长（月）：数字字段，仅在有值时写入，留空则不传
+                if renewal_duration is not None:
+                    sub_payload["fields"]["customfield_10813"] = renewal_duration
 
                 sub_key = self.jira_operator.create_issue(sub_payload)
                 if sub_key:
