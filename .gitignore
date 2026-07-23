@@ -12,3 +12,6 @@ code/mail/
 # Python 缓存
 __pycache__/
 *.py[cod]
+
+# 各 FC app 本地运行日志
+code/securai-fc-jira-ch_opreport/log/

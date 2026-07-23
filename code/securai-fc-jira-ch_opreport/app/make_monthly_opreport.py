@@ -1,67 +1,95 @@
+# -*- coding: utf-8 -*-
+"""jira-ch 运维月报自动生成 (中文+日文双版本).
+
+参考 jira-int 的 make_monthly_opreport_TSIINFRA.py + DEV_WORKFLOW.md.
+- 读 config/opreport_names.csv + config/opreport_hosts.csv (白名单=总评页服务器名).
+- 每个东芝项目生成 中文(运维月报模板.xlsx) + 日文(运维月报模板JP.xlsx) 两份; 尤妮佳PLS仅中文.
+- 白名单规则: 总评页服务器名不包含的告警/资源图表都不记录.
+- 纯 openpyxl (FC 无 Excel), 模板0公式, 保留合并单元格, 定位填入+safe_insert_rows.
+
+已知数据源缺口(v1 用 CSV 字段 best-effort, 待用户确认):
+  1. 告警文案(概要/告警内容/事件汇总)人工月报是中日手写, CSV 备注/告警简述/告警原因 仅单语且不完整.
+  2. TCHFABS 的 6/8 intra-mart 告警未在 jira_get_alert.csv 中.
+  3. tch-prod-rds-sqlserver (RDS) 资源值无 ECS/cmd 数据源.
+"""
 import os
 import re
 import glob
+import math
+import calendar
+import logging
 import pandas as pd
 from openpyxl import load_workbook
-from openpyxl.styles import Alignment, Border, Side
-from datetime import datetime
+from openpyxl.chart import BarChart, ScatterChart, Series, Reference
+from openpyxl.chart.marker import Marker
+from openpyxl.chart.layout import Layout, ManualLayout
+from openpyxl.chart.shapes import GraphicalProperties
+from openpyxl.chart.text import RichText
+from openpyxl.chart.plotarea import DataTable
+from openpyxl.drawing.line import LineProperties
+from openpyxl.drawing.text import Paragraph, ParagraphProperties, CharacterProperties, RichTextProperties
+from openpyxl.drawing.spreadsheet_drawing import TwoCellAnchor, AnchorMarker
+from openpyxl.styles import Font, Border, Side, Alignment
+from openpyxl.utils.datetime import to_excel
+from datetime import datetime, timedelta
 from dateutil.relativedelta import relativedelta
-import logging
-import math
 
-# --- I. 常量定义 ---
-SHEET_COVER = '表紙'
-SHEET_SUMMARY = '総評'
-
-# 【表紙】Sheet 常量
-COVER_CREATE_DATE_ROW = 34  # D34 作成日单元格
-COVER_CREATE_DATE_COL = 4  # D列
-
-# 【総評】Sheet 基础常量
-SUMMARY_RATE_ROW = 53  # 汇率基准行
-SUMMARY_RATE_COL = 4  # D列
-SUMMARY_ACCOUNT_ROW = 17
-SUMMARY_ACCOUNT_COL = 8  # H列
-SUMMARY_DETAIL_START_ROW = 59  # 消费明细插入行
-SUMMARY_DETAIL_COLS = {
-    'ProductCode': 7,  # G列
-    '资源id': 22,  # V列
-    '消费金额': 37,  # AK列
+DATA_FONT = {
+    'CN': Font(name='Microsoft YaHei', size=10),   # 中文告警插入行用微软雅黑
+    'JP': Font(name='MS PGothic', size=10),
 }
-SUMMARY_MERGE_RANGES = [
-    (7, 21),  # G-U
-    (22, 36),  # V-AJ
-    (37, 49),  # AK-AW
-]
 
-# 【総評】Sheet 12个月明细填充区域（核心修改：仅偶数行）
-# D28-AK50 范围内的偶数行：28/30/32/34/36/38/40/42/44/46/48/50，正好12行对应12个月
-SUMMARY_MONTHLY_TARGET_ROWS = list(range(28, 51, 2))
-SUMMARY_MONTHLY_COL_OFFSET = 3  # 列偏移：原A列→D列，+3
-# 列映射保持不变，完全对齐D28-AK50区域
-MONTHLY_COL_YEAR_MONTH = 1 + SUMMARY_MONTHLY_COL_OFFSET  # 年月 → D列
-MONTHLY_COL_AMOUNT_USD = 4 + SUMMARY_MONTHLY_COL_OFFSET  # 消费金额USD → G列
-MONTHLY_COL_AMOUNT_JPY = 11 + SUMMARY_MONTHLY_COL_OFFSET  # 消费金额JPY → N列
-MONTHLY_COL_TAX = 18 + SUMMARY_MONTHLY_COL_OFFSET  # 税金 → U列
-MONTHLY_COL_AGENT_FEE = 26 + SUMMARY_MONTHLY_COL_OFFSET  # 代行费用 → AC列
-MONTHLY_COL_FINAL = 34 + SUMMARY_MONTHLY_COL_OFFSET  # 最终金额 → AK列
+# 资源表数据格式 (用户要求): 所有边框 + 居中 + Microsoft YaHei UI 10
+_THIN = Side(style='thin')
+RES_BORDER = Border(left=_THIN, right=_THIN, top=_THIN, bottom=_THIN)
+RES_ALIGN = Alignment(horizontal='center', vertical='center', wrap_text=True)
+RES_FONT = Font(name='Microsoft YaHei UI', size=10)
+
+TEMPLATE_CN = '运维月报模板.xlsx'
+TEMPLATE_JP = '运维月报模板JP.xlsx'
+
+SHEETS = {
+    'CN': {'cover': '封面', 'summary': '总评1-7', 'cpu': '资源 (CPU)', 'memory': '资源 (Memory)',
+           'disk': '资源 (Disk)', 'trend': '推移'},
+    'JP': {'cover': '表紙', 'summary': '総評1-7', 'cpu': 'リソース (CPU)', 'memory': 'リソース (Memory)',
+           'disk': 'リソース (Disk )', 'trend': '推移'},
+}
+
+# 総評 LAYOUT (当前模板固定行号; CN/JP 不同). 检测/事件/资源表在 expl(2-2説明) 下方,
+# 它们的行插入不移动 alert_count/expl (在其上方), 故图表用 overview offset.
+LAYOUT = {
+    'CN': {
+        'greeting_row': 1, 'overview_row': 4, 'alert_count_row': 7, 'expl_row': 29,
+        'detection_row': 31, 'incident_row': 34, 'table_header_row': 38, 'server_row': 44,
+        'env_text': '生产环境',
+        'no_alert_overview': '各服务器上均未发现异常，系统整体运行稳定。',
+        'no_alert_detection': '系统运行平稳，未见异常。',
+        'no_alert_incident': '系统运行平稳，未见异常。',
+        'alert_count_fmt': '2-1告警件数：{n}件',
+    },
+    'JP': {
+        'greeting_row': 2, 'overview_row': 5, 'alert_count_row': 8, 'expl_row': 42,
+        'detection_row': 44, 'incident_row': 47, 'table_header_row': 51, 'server_row': 57,
+        'env_text': '本番環境',
+        'no_alert_overview': '全体的に安定稼働しております。',
+        'no_alert_detection': '特にございません。',
+        'no_alert_incident': '特にございません。',
+        'alert_count_fmt': '2-1アラート件数：{n}件',
+    },
+}
+
+RESOURCE_TITLE_START_ROW = 3
+RESOURCE_INTERVAL_ROWS = 18
+RESOURCE_DATA_START_COL = 20  # T列
 
 
-# --- II. 辅助函数 ---
 def init_logger():
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    log_dir = os.path.join(script_dir, '/jira', 'log')
+    log_dir = os.path.normpath(os.path.join(os.path.dirname(__file__), '../../jira/log'))
     os.makedirs(log_dir, exist_ok=True)
-    log_file = os.path.join(log_dir, 'monthly_report.log')
-
+    log_file = os.path.join(log_dir, 'monthly_opreport_ch.log')
     logging.basicConfig(
-        level=logging.DEBUG,
-        format='%(asctime)s - %(levelname)s - %(message)s',
-        handlers=[
-            logging.FileHandler(log_file, encoding='utf-8'),
-            logging.StreamHandler()
-        ]
-    )
+        level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s',
+        handlers=[logging.FileHandler(log_file, encoding='utf-8'), logging.StreamHandler()])
     return logging.getLogger(__name__)
 
 
@@ -69,413 +97,599 @@ logger = init_logger()
 
 
 def safe_read_csv(file_path):
-    for encoding in ['utf-8', 'gbk', 'shift-jis', 'latin1']:
+    for encoding in ['utf-8-sig', 'utf-8', 'gbk', 'shift-jis', 'latin1']:
         try:
-            df = pd.read_csv(file_path, encoding=encoding, sep=',')
-            logger.debug(f"成功使用 {encoding} 编码读取文件: {file_path}")
-            return df
-        except UnicodeDecodeError:
+            return pd.read_csv(file_path, encoding=encoding)
+        except (UnicodeDecodeError, UnicodeError):
             continue
         except Exception as e:
-            logger.warning(f"使用 {encoding} 读取文件 {file_path} 失败: {e}")
+            logger.warning(f"读取文件 {file_path} 失败: {e}")
             continue
-
-    error_msg = f"无法使用 utf-8/gbk/shift-jis/latin1 编码读取文件: {file_path}"
-    logger.error(error_msg)
-    raise IOError(error_msg)
+    raise IOError(f"无法读取文件: {file_path}")
 
 
-def safe_write_cell(sheet, row_num, column, value):
-    try:
-        sheet.cell(row=row_num, column=column).value = value
-    except AttributeError:
-        coord = sheet.cell(row=row_num, column=column).coordinate
-        logger.warning(f"跳过写入单元格 {coord} (R{row_num}C{column})")
-        pass
+def get_alert_circle_number(n):
+    circles = '①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳'
+    return circles[n - 1] if 1 <= n <= 20 else f'({n})'
 
 
-# --- III. 主要逻辑函数 ---
-def load_and_preprocess_data(script_dir, target_date):
-    def get_absolute_path(rel_path):
-        return os.path.normpath(os.path.join(script_dir, rel_path))
+def safe_insert_rows(ws, idx, n):
+    if n <= 0:
+        return
+    affected = [(mr.min_col, mr.min_row, mr.max_col, mr.max_row)
+                for mr in list(ws.merged_cells.ranges) if mr.max_row >= idx]
+    for mr in list(ws.merged_cells.ranges):
+        if mr.max_row >= idx:
+            ws.unmerge_cells(str(mr))
+    ws.insert_rows(idx, n)
+    for c1, r1, c2, r2 in affected:
+        new_r1 = r1 + n if r1 >= idx else r1
+        ws.merge_cells(start_row=new_r1, start_column=c1, end_row=r2 + n, end_column=c2)
 
-    template_path = get_absolute_path("../../jira/monthly_report/课金月报模板.xlsx")
-    resale_csv = get_absolute_path("../../jira/data/resale_business_details.csv")
-    jira_csv = get_absolute_path("../../jira/data/jira_get_account.csv")
-    aliyun_bill_dir = get_absolute_path("../../jira/data")
-    aliyun_bill_pattern = os.path.join(aliyun_bill_dir, "aliyun_bill_*.csv")
-    rate_csv = get_absolute_path("../../jira/data/rate.csv")
-    output_dir = get_absolute_path("../../jira/monthly_report")
+
+def parse_account_tag(tag_str):
+    if not tag_str or pd.isna(tag_str) or str(tag_str).strip() in ('', 'nan'):
+        return None
+    s = str(tag_str).strip()
+    km, vm = re.search(r'key:(\S+)', s), re.search(r'value:(\S+)', s)
+    return f"{km.group(1)}:{vm.group(1)}" if km and vm else s
+
+
+# --- 配置 / 数据 ---
+def load_config(script_dir):
+    cfg_dir = os.path.normpath(os.path.join(script_dir, '../../jira/config'))
+    return (safe_read_csv(os.path.join(cfg_dir, 'opreport_names.csv')),
+            safe_read_csv(os.path.join(cfg_dir, 'opreport_hosts.csv')))
+
+
+def load_all_data(script_dir):
+    def p(rel): return os.path.normpath(os.path.join(script_dir, rel))
+    data_dir = p('../../jira/data')
+    output_dir = p('../../jira/monthly_report')
+    template_dir = p('../../jira/monthly_report')
     os.makedirs(output_dir, exist_ok=True)
-
-    logger.info(f"模板文件路径：{template_path}")
-    for path in [template_path, resale_csv, jira_csv, rate_csv]:
-        if not os.path.exists(path):
-            error_msg = f"关键文件不存在：{path}"
-            logger.error(error_msg)
-            raise FileNotFoundError(error_msg)
-
-    # 读取汇率
-    logger.info("读取汇率数据...")
-    rate_df = safe_read_csv(rate_csv)
-    rate_df['年月'] = rate_df['年月'].astype(str).str.strip()
-    rate_dict = pd.Series(rate_df['汇率'].values, index=rate_df['年月']).to_dict()
-    logger.info(f"汇率加载完成: {rate_dict}")
-
-    # 读取转售数据
-    logger.info("开始读取转售数据...")
-    resale_df = safe_read_csv(resale_csv)
-    resale_df['原始代行费率'] = resale_df['代行费率'].astype(str).replace('nan', '', regex=False).fillna('')
-    if '税率' in resale_df.columns:
-        resale_df['原始税率'] = resale_df['税率'].astype(str).replace('nan', '', regex=False).fillna('')
-    else:
-        resale_df['原始税率'] = ''
-
-    resale_df['代行费率'] = resale_df['代行费率'].apply(
-        lambda x: float(str(x).strip().strip('%')) / 100 if pd.notna(x) and isinstance(x, str) and str(
-            x).strip().endswith('%') else pd.to_numeric(x, errors='coerce') if pd.notna(x) else 0.0
-    ).fillna(0.0)
-
-    if '税率' not in resale_df.columns:
-        logger.warning("转售数据中未找到 '税率' 列，使用默认值 0.1")
-        resale_df['税率'] = 0.1
-    resale_df['税率'] = resale_df['税率'].apply(
-        lambda x: float(str(x).strip().strip('%')) / 100 if pd.notna(x) and isinstance(x, str) and str(
-            x).strip().endswith('%') else pd.to_numeric(x, errors='coerce') if pd.notna(x) else 0.1
-    ).fillna(0.1)
-
-    resale_df['客户公司名称'] = resale_df['Project Name'].apply(
-        lambda x: (re.search(r'【(.*?)】', str(x)).group(1) if re.search(r'【(.*?)】', str(x)) else str(x)) + '   御中'
-    )
-
-    # 合并Jira数据
-    logger.info("读取Jira账号数据并合并...")
-    jira_df = safe_read_csv(jira_csv)
-    jira_df['标签'] = jira_df['标签'].astype(str).replace('nan', '', regex=False).str.strip()
-    merged_df = pd.merge(resale_df, jira_df, on='Project Key', how='left')
-    merged_df['资源所属账号'] = merged_df['资源所属账号'].fillna('未知账号')
-    merged_df['Project Key'] = merged_df['Project Key'].fillna('未知项目')
-    merged_df = merged_df[merged_df['资源所属账号'] != '未知账号']
-    logger.info(f"数据合并完成，共 {len(merged_df)} 条记录")
-
-    # 读取阿里云账单
-    logger.info("读取阿里云账单数据...")
-    last_month_year = target_date.year
-    last_month = target_date.month
-    end_period = f"{last_month_year}-{last_month:02d}"
-    start_date = datetime(last_month_year, last_month, 1) - relativedelta(months=11)
-    start_period = f"{start_date.year}-{start_date.month:02d}"
-
-    aliyun_bills_by_period = {}
-    bill_files = glob.glob(aliyun_bill_pattern)
-
-    for bill_file in bill_files:
-        basename = os.path.basename(bill_file)
-        match = re.search(r'aliyun_bill_(\d{4})-?(\d{2})\.csv', basename)
-        if match:
-            period = f"{match.group(1)}-{match.group(2)}"
-            if start_period <= period <= end_period:
-                try:
-                    df = safe_read_csv(bill_file)
-                except IOError:
-                    logger.warning(f"无法读取账单文件 {basename}，跳过。")
-                    continue
-
-                required_cols = ['资源所属账号', '标签', '消费金额', 'ProductCode', '资源id']
-                if not all(col in df.columns for col in required_cols):
-                    logger.warning(f"账单 {period} 缺少必要列，跳过")
-                    continue
-
-                df['资源所属账号'] = df['资源所属账号'].astype(str).str.strip()
-                df['标签'] = df['标签'].astype(str).replace('nan', '', regex=False).str.strip()
-                df['消费金额'] = pd.to_numeric(df['消费金额'], errors='coerce').fillna(0)
-                aliyun_bills_by_period[period] = df
-                logger.info(f"账单 {period} 加载完成，共 {len(df)} 条记录")
-        else:
-            logger.warning(f"跳过不符合命名规范的文件：{basename}")
-
-    if not aliyun_bills_by_period:
-        logger.warning("未找到符合周期的阿里云账单数据")
-
-    return template_path, output_dir, merged_df, aliyun_bills_by_period, start_period, end_period, rate_dict
+    alert_csv = os.path.join(data_dir, 'jira_get_alert.csv')
+    ecs_csv = os.path.join(data_dir, 'aliyun_ecs_op.csv')
+    cmd_csv = os.path.join(data_dir, 'aliyun_op_cmd_summary.csv')
+    for f in [alert_csv, ecs_csv, cmd_csv]:
+        if not os.path.exists(f):
+            raise FileNotFoundError(f"关键文件不存在: {f}")
+    return {
+        'data_dir': data_dir, 'output_dir': output_dir, 'template_dir': template_dir,
+        'alert': safe_read_csv(alert_csv), 'ecs': safe_read_csv(ecs_csv),
+        'cmd_summary': safe_read_csv(cmd_csv),
+        'rds_op': safe_read_csv(os.path.join(data_dir, 'aliyun_rds_op.csv')) if os.path.exists(os.path.join(data_dir, 'aliyun_rds_op.csv')) else pd.DataFrame(),
+        'rds_cmd': safe_read_csv(os.path.join(data_dir, 'aliyun_rds_cmd_summary.csv')) if os.path.exists(os.path.join(data_dir, 'aliyun_rds_cmd_summary.csv')) else pd.DataFrame(),
+    }
 
 
-def process_account_bills(account, current_tag, aliyun_bills_by_period, start_period, end_period):
-    current_tag = str(current_tag).strip() if pd.notna(current_tag) else ""
-    monthly_summary = {}
-    monthly_details = {}
-
-    current_date = datetime.strptime(start_period, "%Y-%m")
-    end_date = datetime.strptime(end_period, "%Y-%m")
-    period_list = []
-
-    while current_date <= end_date:
-        period_list.append(current_date.strftime("%Y-%m"))
-        current_date += relativedelta(months=1)
-
-    for period in period_list:
-        full_df = aliyun_bills_by_period.get(period)
-        if full_df is None:
-            monthly_summary[period] = 0.0
-            monthly_details[period] = pd.DataFrame()
-            continue
-
-        account_df = full_df.query('`资源所属账号` == @account')
-        if current_tag:
-            filtered_df = account_df.query('`标签` == @current_tag')
-        else:
-            filtered_df = account_df
-
-        if not filtered_df.empty:
-            total_amount_period = filtered_df['消费金额'].sum()
-            monthly_summary[period] = total_amount_period
-            monthly_details[period] = filtered_df[['资源所属账号', 'ProductCode', '资源id', '消费金额']]
-        else:
-            monthly_summary[period] = 0.0
-            monthly_details[period] = pd.DataFrame()
-
-        logger.debug(f"周期 {period} 筛选后金额: {monthly_summary[period]:.2f}")
-
-    last_month_key = end_period
-    total_amount = monthly_summary.get(last_month_key, 0.0)
-    account_details = monthly_details.get(last_month_key, pd.DataFrame())
-
-    return monthly_summary, total_amount, account_details
+def get_whitelist_hosts(hosts_df, project_key):
+    sub = hosts_df[hosts_df['Project Key'] == project_key]
+    return [(str(r['服务器名']), str(r['资源所属账号']), str(r.get('InstanceId', '') or ''),
+             str(r.get('资源类型', 'ECS'))) for _, r in sub.iterrows()]
 
 
-def populate_template(template_path, row_data, monthly_summary, account_details, date_range, date_str_d58, rate_dict,
-                      end_period, today):
-    account = row_data['资源所属账号']
-    agent_rate = row_data.get('代行费率', 0.0)
-    tax_rate = row_data.get('税率', 0.1)
-    current_tag = row_data.get('标签')
-    company_name = row_data.get('客户公司名称', '未知公司')
+def get_alerts_for_project(alert_df, project_key, whitelist_names, target_year, target_month):
+    proj = alert_df[alert_df['Project Key'] == project_key].copy()
+    if proj.empty:
+        return pd.DataFrame()
+    if '备注' in proj.columns:
+        proj = proj[proj['备注'].astype(str).str.strip() != '不记录月报']
+    wl = set(n.lower() for n in whitelist_names)
+    if '告警目标' in proj.columns:
+        proj = proj[proj['告警目标'].astype(str).str.lower().isin(wl)]
+    if proj.empty:
+        return pd.DataFrame()
+    proj['告警检测日时'] = pd.to_datetime(proj['告警检测日时'], errors='coerce', utc=True
+                                     ).dt.tz_convert('Asia/Shanghai').dt.tz_localize(None)  # jira-ch 用中国时(+0800), 非JST
+    proj = proj.dropna(subset=['告警检测日时'])
+    start = datetime(target_year, target_month, 1)
+    end = start + relativedelta(months=1) - timedelta(seconds=1)
+    return proj[(proj['告警检测日时'] >= start) & (proj['告警检测日时'] <= end)].sort_values('告警检测日时')
 
-    original_tax_rate_str = row_data.get('原始税率', '')
-    original_agent_rate_str = row_data.get('原始代行费率', '')
-    replace_tax_val = original_tax_rate_str.strip().replace('nan', '')
-    replace_agent_val = original_agent_rate_str.strip().replace('nan', '')
 
-    try:
-        current_wb = load_workbook(template_path)
-    except Exception as e:
-        logger.error(f"加载模板失败：{str(e)}", exc_info=True)
-        raise
-
-    # 填充【表紙】Sheet
-    if SHEET_COVER in current_wb.sheetnames:
-        cover_sheet = current_wb[SHEET_COVER]
-        for cell in cover_sheet.iter_rows(values_only=False):
-            for c in cell:
-                if isinstance(c.value, str):
-                    if '年月日' in c.value:
-                        c.value = c.value.replace('年月日', date_range)
-                    if '客户公司名称' in c.value:
-                        c.value = c.value.replace('客户公司名称', company_name)
-
-        # D34 作成日填充
-        create_date_str = f"作成日：{today.year}/{today.month}/{today.day}"
-        safe_write_cell(cover_sheet, COVER_CREATE_DATE_ROW, COVER_CREATE_DATE_COL, create_date_str)
-        logger.debug(f"【{SHEET_COVER}】D34 作成日填充完成：{create_date_str}")
-
-    # 填充【総評】Sheet
-    if SHEET_SUMMARY in current_wb.sheetnames:
-        summary_sheet = current_wb[SHEET_SUMMARY]
-
-        # 全局占位符 AAA/BBB 替换
-        logger.info(f"【{SHEET_SUMMARY}】全局替换 AAA/BBB 占位符")
-        for row in summary_sheet.iter_rows(values_only=False):
-            for cell in row:
-                if isinstance(cell.value, str):
-                    if 'AAA' in cell.value:
-                        cell.value = cell.value.replace('AAA', replace_tax_val)
-                    elif 'BBB' in cell.value:
-                        cell.value = cell.value.replace('BBB', replace_agent_val)
-
-        # D53 汇率基准填充
-        display_rate_value = row_data.get('汇率', 0.0) * 100
-        rate_content = f"レート基準 {date_str_d58} 100 USD= {display_rate_value:.1f} JPY"
-        safe_write_cell(summary_sheet, SUMMARY_RATE_ROW, SUMMARY_RATE_COL, rate_content)
-
-        # H17 账号信息填充
-        tag_display = str(current_tag).strip() if pd.notna(current_tag) else ""
-        account_content = account + (f" ({current_tag})" if current_tag else "")
-        safe_write_cell(summary_sheet, SUMMARY_ACCOUNT_ROW, SUMMARY_ACCOUNT_COL, account_content)
-
-        # ====================== 核心修改：D28-AK50 仅偶数行填充 ======================
-        logger.info(f"【{SHEET_SUMMARY}】开始填充12个月明细，仅填充D28-AK50区域偶数行")
-        end_month = datetime.strptime(end_period, "%Y-%m")
-        # 遍历目标偶数行：idx=0对应28行（13个月前），idx=11对应50行（上个月）
-        for idx, current_row in enumerate(SUMMARY_MONTHLY_TARGET_ROWS):
-            # 时间逻辑保持不变：最早的月份在最上方，最新的上个月在最下方
-            months_ago = 11 - idx
-            current_month = end_month - relativedelta(months=months_ago)
-            period_str = current_month.strftime("%Y-%m")
-
-            # 获取当月数据
-            amount_usd = monthly_summary.get(period_str, 0.0)
-            current_exchange_rate = rate_dict.get(period_str, 0.0)
-            if current_exchange_rate == 0.0:
-                logger.warning(f"{period_str} 未在rate.csv中找到对应汇率，使用0.0计算")
-
-            # 向上取整计算各项金额
-            amount_jpy_raw = amount_usd * current_exchange_rate
-            amount_jpy = math.ceil(amount_jpy_raw)
-            tax_amount = math.ceil(amount_jpy * tax_rate)
-            agent_fee = math.ceil((amount_jpy + tax_amount) * agent_rate)
-            final_amount = math.ceil(amount_jpy + tax_amount + agent_fee)
-
-            # 写入对应单元格（仅偶数行）
-            safe_write_cell(summary_sheet, current_row, MONTHLY_COL_YEAR_MONTH, period_str)
-            safe_write_cell(summary_sheet, current_row, MONTHLY_COL_AMOUNT_USD, amount_usd)
-            safe_write_cell(summary_sheet, current_row, MONTHLY_COL_AMOUNT_JPY, amount_jpy)
-            safe_write_cell(summary_sheet, current_row, MONTHLY_COL_TAX, tax_amount)
-            safe_write_cell(summary_sheet, current_row, MONTHLY_COL_AGENT_FEE, agent_fee)
-            safe_write_cell(summary_sheet, current_row, MONTHLY_COL_FINAL, final_amount)
-
-            logger.debug(f"填充 {period_str} → 行{current_row}（偶数行）：USD={amount_usd:.2f}, JPY={amount_jpy}")
-        # ====================== 偶数行填充结束 ======================
-
-        # ====================== 59行开始的消费明细插入 (已修改：增加边框) ======================
-        insert_row = SUMMARY_DETAIL_START_ROW
-        if not account_details.empty:
-            num_rows = len(account_details)
-            summary_sheet.insert_rows(insert_row, amount=num_rows)
-
-            # 定义样式：居中对齐 + 细边框
-            center_align = Alignment(horizontal='center', vertical='center', wrap_text=True)
-
-            # --- 新增：定义边框样式 ---
-            thin_side = Side(style='thin', color='000000')  # 黑色细边框
-            thin_border = Border(
-                left=thin_side,
-                right=thin_side,
-                top=thin_side,
-                bottom=thin_side
-            )
-
-            # 继承模板原有金额格式
+def load_monitoring_data(data_dir, account, instance_name, metric_type, is_rds=False):
+    """加载主机监控时序. ECS: {metric}_{name}.csv; RDS: rds_{metric}_{name}.csv."""
+    monitor_dir = os.path.join(data_dir, f'监控数据_{account}')
+    if not os.path.exists(monitor_dir):
+        return pd.DataFrame()
+    prefix = f'rds_{metric_type}_' if is_rds else f'{metric_type}_'
+    for f in glob.glob(os.path.join(monitor_dir, f'{prefix}*.csv')):
+        name = os.path.basename(f).replace(prefix, '').replace('.csv', '')
+        if name.lower() == instance_name.lower():
             try:
-                reference_row = SUMMARY_DETAIL_START_ROW - 1
-                col_money = SUMMARY_DETAIL_COLS['消费金额']
-                ref_cell_money = summary_sheet.cell(row=reference_row, column=col_money)
-                money_style = ref_cell_money.number_format
-            except Exception:
-                money_style = '0.00'
+                df = safe_read_csv(f)
+                if 'timestamp' in df.columns:
+                    df['datetime'] = pd.to_datetime(df['timestamp'], unit='ms')
+                    df = df.sort_values('datetime')
+                return df
+            except Exception as e:
+                logger.warning(f"读取监控数据失败 {f}: {e}")
+                return pd.DataFrame()
+    return pd.DataFrame()
 
-            for row_idx, (_, detail_row) in enumerate(account_details.iterrows(), start=insert_row):
-                col_type = SUMMARY_DETAIL_COLS['ProductCode']
-                col_id = SUMMARY_DETAIL_COLS['资源id']
-                col_money = SUMMARY_DETAIL_COLS['消费金额']
 
-                # 写入数据
-                safe_write_cell(summary_sheet, row_idx, col_type, detail_row.get('ProductCode', ''))
-                safe_write_cell(summary_sheet, row_idx, col_id, detail_row.get('资源id', ''))
-                money_cell = summary_sheet.cell(row=row_idx, column=col_money)
-                money_cell.value = detail_row.get('消费金额', 0.0)
+# --- 告警文案 (best-effort, 可替换) ---
+def alert_overview_text(row, lang):
+    remark = row.get('备注', '')
+    dt = row['告警检测日时']
+    if pd.isna(remark) or not str(remark).strip() or str(remark).strip() in ('nan', '123。'):
+        target = str(row.get('告警目标', ''))
+        txt = f"{target}サーバのアラートを検知しました。" if lang == 'JP' else f"{target}服务器触发告警。"
+        return f"{dt.month}/{dt.day}、{txt}"
+    return f"{dt.month}/{dt.day}、{str(remark).strip()}"
 
-                # 合并单元格
-                for start_col, end_col in SUMMARY_MERGE_RANGES:
-                    try:
-                        summary_sheet.merge_cells(start_row=row_idx, start_column=start_col, end_row=row_idx,
-                                                  end_column=end_col)
-                    except ValueError:
-                        pass
 
-                # --- 修改：设置格式与边框 ---
-                # 遍历所有合并区域的列，统一设置边框和对齐
-                for start_col, end_col in SUMMARY_MERGE_RANGES:
-                    for col in range(start_col, end_col + 1):
-                        cell = summary_sheet.cell(row=row_idx, column=col)
-                        cell.alignment = center_align
-                        cell.border = thin_border  # 应用边框
+def alert_detection_text(row, idx, lang):
+    dt = row['告警检测日时']
+    date_str = f"{dt.year}-{dt.month}-{dt.day} {dt.hour}:{dt.minute:02d}"
+    desc = str(row.get('告警简述', '') or '').strip()
+    if lang == 'JP':
+        return f"アラート{get_alert_circle_number(idx + 1)}：{date_str} {desc}".strip()
+    return f"告警{idx + 1}：{date_str} {desc}".strip()
 
-                # 单独设置金额列的数字格式
-                money_cell.number_format = money_style
 
-            logger.info(f"【{SHEET_SUMMARY}】消费明细填充完成，共{num_rows}行，已添加边框")
-        # ====================== 消费明细插入结束 ======================
+def alert_incident_groups(current_alerts, lang):
+    groups = {}
+    for idx, (_, row) in enumerate(current_alerts.iterrows()):
+        reason = row.get('告警原因', '')
+        if pd.isna(reason) or not str(reason).strip() or str(reason).strip() in ('nan',):
+            continue
+        groups.setdefault(str(reason).strip(), []).append(idx + 1)
+    return list(groups.items())
 
-    return current_wb
+
+def incident_line(nums, reason, lang):
+    nums_str = '、'.join(get_alert_circle_number(n) if lang == 'JP' else str(n) for n in nums)
+    return f"{'アラート' if lang == 'JP' else '告警'}{nums_str}：{reason}"
+
+
+# --- Sheet 填充 ---
+def populate_cover(wb, lang, company, system, report_name, target_year, target_month, today):
+    sn = SHEETS[lang]['cover']
+    if sn not in wb.sheetnames:
+        return
+    ws = wb[sn]
+    if lang == 'CN':
+        ws.cell(3, 1).value = f"{company}　"
+        ws.cell(8, 1).value = f"{system}\n{target_year}年{target_month}月　{report_name}"
+        ws.cell(29, 1).value = f"\n制作日期：{today.year}/{today.month}/{today.day}\n赛客锐云计算信息技术（大连）有限公司"
+    else:
+        ws.cell(3, 1).value = f"{company}　御中"
+        ws.cell(8, 1).value = f"{system}\n{target_year}年{target_month}月　{report_name}"
+        ws.cell(29, 1).value = f"\n作成日：{today.year}/{today.month}/{today.day}\nセキュライ大連"
+    logger.info(f"【{lang} 表紙】{company} / {system}")
+
+
+def _set_cell(ws, row, col, value, lang='JP'):
+    c = ws.cell(row=row, column=col)
+    c.value = value
+    c.font = DATA_FONT[lang]
+
+
+def _replace_date_placeholders(ws, target_year, target_month):
+    for r in range(1, 3):
+        v = ws.cell(r, 1).value
+        if isinstance(v, str) and ('YYYY' in v or 'M月' in v):
+            ws.cell(r, 1).value = v.replace('YYYY', str(target_year)).replace('M月', f'{target_month}月')
+
+
+def _is_system_disk(panfu):
+    p = str(panfu).strip()
+    return p.startswith('/dev/vda') or p.upper().startswith('C:')
+
+
+def _to_float(v):
+    try:
+        return float(v) if v is not None and str(v).strip() not in ('', 'nan', '-') else 0.0
+    except (ValueError, TypeError):
+        return 0.0
+
+
+def _ceil_int(val):
+    try:
+        return int(math.ceil(float(val)))
+    except (ValueError, TypeError):
+        return val
+
+
+def _fill_resource_table(ws, lang, layout, cmd_proj, ecs_info, rds_info, whitelist, offset):
+    """资源表: 模板1服务器槽 -> 插入(N-1)行, 填 D-O, 合并 B:C / A(环境). 返回新增 offset (N-1)."""
+    L = layout
+    server_row = L['server_row'] + offset
+    n = len(whitelist)
+    if n == 0:
+        return 0
+    if n > 1:
+        safe_insert_rows(ws, server_row + 1, n - 1)
+    # 环境列 A 合并 (跨所有服务器行); 模板已有 env 文本
+    env_cell = ws.cell(server_row, 1)
+    if env_cell.value is None or str(env_cell.value).strip() == '':
+        env_cell.value = L['env_text']
+    for mr in list(ws.merged_cells.ranges):
+        if mr.min_col == 1 and mr.min_row == server_row:
+            ws.unmerge_cells(str(mr))
+    if n > 1:
+        ws.merge_cells(start_row=server_row, start_column=1, end_row=server_row + n - 1, end_column=1)
+    for idx, (host, account, inst_id, rtype) in enumerate(whitelist):
+        r = server_row + idx
+        if not any(mr.min_row == r and mr.min_col <= 2 <= mr.max_col for mr in ws.merged_cells.ranges):
+            ws.merge_cells(start_row=r, start_column=2, end_row=r, end_column=3)
+        ws.cell(r, 2).value = host
+        rows = cmd_proj[cmd_proj['InstanceName'].astype(str).str.lower() == host.lower()] if not cmd_proj.empty else pd.DataFrame()
+        if rtype == 'RDS':
+            ri = rds_info.get(host.lower(), {})
+            ws.cell(r, 4).value = ri.get('cpu', '-')       # D CPU核数
+            ws.cell(r, 5).value = ri.get('cpu_min', '-')    # E
+            ws.cell(r, 6).value = ri.get('cpu_max', '-')    # F
+            ws.cell(r, 7).value = ri.get('cpu_avg', '-')    # G
+            ws.cell(r, 8).value = ri.get('mem_gb', '-')     # H
+            ws.cell(r, 9).value = ri.get('mem_min', '-')    # I (SQLServer RDS 无 memory -> '-')
+            ws.cell(r, 10).value = ri.get('mem_max', '-')
+            ws.cell(r, 11).value = ri.get('mem_avg', '-')
+            ws.cell(r, 12).value = '-'                      # L 系统盘 (RDS 无)
+            ws.cell(r, 13).value = '-'                      # M
+            ws.cell(r, 14).value = ri.get('disk_gb', '-')   # N 数据盘
+            ws.cell(r, 15).value = ri.get('disk_max', '-')  # O
+            logger.info(f"  【{lang} 资源表】{host} (RDS): 填充完成")
+            continue
+        if rows.empty:
+            for c in (12, 13):  # L,M 系统盘留 '-'
+                ws.cell(r, c).value = '-'
+            logger.warning(f"  【{lang} 资源表】{host}: 无 cmd 数据, 留空")
+            continue
+        first = rows.iloc[0]
+        sys_rows = rows[rows['盘符'].astype(str).apply(_is_system_disk)]
+        sys_row = sys_rows.iloc[0] if not sys_rows.empty else first
+        data_cands = rows[~rows['盘符'].astype(str).apply(_is_system_disk)]
+        data_row = data_cands.loc[data_cands['磁盘大小(GB)'].apply(_to_float).idxmax()] if not data_cands.empty else None
+        info = ecs_info.get(host.lower(), {})
+        ws.cell(r, 4).value = info.get('cpu', first.get('CPU(核)', ''))
+        ws.cell(r, 5).value = first.get('CPU最小使用率(%)', '')
+        ws.cell(r, 6).value = first.get('CPU最大使用率(%)', '')
+        ws.cell(r, 7).value = first.get('CPU平均使用率(%)', '')
+        ws.cell(r, 8).value = info.get('mem_gb', '')
+        ws.cell(r, 9).value = first.get('内存最小使用率(%)', '')
+        ws.cell(r, 10).value = first.get('内存最大使用率(%)', '')
+        ws.cell(r, 11).value = first.get('内存平均使用率(%)', '')
+        ws.cell(r, 12).value = _ceil_int(sys_row.get('磁盘大小(GB)', ''))   # L
+        ws.cell(r, 13).value = sys_row.get('磁盘最大使用率（%)', '')          # M
+        if data_row is not None:
+            ws.cell(r, 14).value = _ceil_int(data_row.get('磁盘大小(GB)', ''))   # N
+            ws.cell(r, 15).value = data_row.get('磁盘最大使用率（%)', '')         # O
+        else:
+            ws.cell(r, 14).value = '-'
+            ws.cell(r, 15).value = '-'
+    logger.info(f"【{lang} 资源表】{n}台主机")
+    # 格式化资源表 (所有边框+居中+Microsoft YaHei UI 10) - 仅资源表区, 之后部分保持模板
+    hdr_row = L['table_header_row'] + offset
+    for r in range(hdr_row, server_row + n):
+        for c in range(1, 16):  # A~O
+            try:
+                cell = ws.cell(r, c)
+                cell.border = RES_BORDER
+                cell.alignment = RES_ALIGN
+                cell.font = RES_FONT
+            except AttributeError:
+                pass  # MergedCell 跳过
+    return n - 1 if n > 1 else 0
+
+
+def populate_summary(wb, lang, project_key, current_alerts, cmd_proj, ecs_info, rds_info,
+                     whitelist, target_year, target_month, today):
+    sn = SHEETS[lang]['summary']
+    if sn not in wb.sheetnames:
+        return
+    ws = wb[sn]
+    L = LAYOUT[lang]
+    _replace_date_placeholders(ws, target_year, target_month)
+    alert_count = len(current_alerts)
+    offset = 0
+
+    # 1、总体情况 概要 (插入行会移动下方 alert_count/expl)
+    if alert_count > 0:
+        _set_cell(ws, L['overview_row'], 1, None, lang)
+        if alert_count > 1:
+            safe_insert_rows(ws, L['overview_row'] + 1, alert_count - 1)
+            offset += alert_count - 1
+        for idx, (_, row) in enumerate(current_alerts.iterrows()):
+            _set_cell(ws, L['overview_row'] + idx, 1, alert_overview_text(row, lang), lang)
+    chart_ov = offset  # alert_count/expl 只受 overview 插入影响
+
+    # 2-1 告警件数
+    _set_cell(ws, L['alert_count_row'] + offset, 1, L['alert_count_fmt'].format(n=alert_count), lang)
+
+    # ■告警内容 / 検知内容 (在 expl 下方, 插入不移动 alert_count/expl)
+    det_row = L['detection_row'] + offset
+    if alert_count <= 0:
+        _set_cell(ws, det_row, 1, L['no_alert_detection'], lang)
+    else:
+        _set_cell(ws, det_row, 1, None, lang)
+        if alert_count > 1:
+            safe_insert_rows(ws, det_row + 1, alert_count - 1)
+            offset += alert_count - 1
+        for idx, (_, row) in enumerate(current_alerts.iterrows()):
+            _set_cell(ws, det_row + idx, 1, alert_detection_text(row, idx, lang), lang)
+
+    # ■事件汇总 / 事象纏め
+    inc_row = L['incident_row'] + offset
+    groups = alert_incident_groups(current_alerts, lang)
+    if alert_count <= 0 or not groups:
+        _set_cell(ws, inc_row, 1, L['no_alert_incident'], lang)
+    else:
+        _set_cell(ws, inc_row, 1, None, lang)
+        if len(groups) > 1:
+            safe_insert_rows(ws, inc_row + 1, len(groups) - 1)
+            offset += len(groups) - 1
+        for gi, (reason, nums) in enumerate(groups):
+            _set_cell(ws, inc_row + gi, 1, incident_line(nums, reason, lang), lang)
+
+    # 资源表 (插入服务器行, 在 expl 下方, 不影响图表)
+    offset += _fill_resource_table(ws, lang, L, cmd_proj, ecs_info, rds_info, whitelist, offset)
+
+    # BarChart (alert_count+1 ~ expl-2, 用 overview offset)
+    _create_alert_chart(wb, ws, lang, L['alert_count_row'] + chart_ov, L['expl_row'] + chart_ov)
+    logger.info(f"【{lang} 総評】alert={alert_count} groups={len(groups)} offset={offset} chart_ov={chart_ov}")
+
+
+def _create_alert_chart(wb, ws, lang, alert_count_row_1idx, expl_row_1idx):
+    """BarChart: twoCellAnchor A{AC+1} ~ O{expl-2}, 引用推移 sheet."""
+    trend_sn = SHEETS[lang]['trend']
+    if trend_sn not in wb.sheetnames:
+        return
+    trend_ws = wb[trend_sn]
+    max_data_row = 3
+    for r in range(3, trend_ws.max_row + 1):
+        if trend_ws.cell(r, 2).value:
+            max_data_row = r
+        else:
+            break
+    if max_data_row < 3:
+        return
+    chart = BarChart()
+    chart.type = "col"
+    chart.title = "全サーバアラート対応件数" if lang == 'JP' else "全服务器告警对应件数"
+    chart.style = 10
+    chart.add_data(Reference(trend_ws, min_col=3, min_row=2, max_col=4, max_row=max_data_row),
+                   titles_from_data=True)
+    chart.set_categories(Reference(trend_ws, min_col=2, min_row=3, max_row=max_data_row))
+    chart.shape = 4
+    chart.y_axis.scaling.min = 0
+    chart.y_axis.scaling.max = 10
+    chart.y_axis.tickLblPos = 'nextTo'
+    chart.y_axis.delete = False
+    chart.x_axis.tickLblPos = 'low'
+    chart.x_axis.delete = False
+    chart.x_axis.txPr = RichText(
+        bodyPr=RichTextProperties(rot=0),
+        p=[Paragraph(pPr=ParagraphProperties(defRPr=CharacterProperties(sz=900)),
+                     endParaRPr=CharacterProperties(sz=900))])
+    chart.plot_area.dTable = DataTable(showHorzBorder=True, showVertBorder=True, showKeys=True)
+    chart.legend = None
+    # 绘画区上方留白 (ManualLayout y=0.10); 设 chart.layout 而非 plot_area.layout
+    chart.layout = Layout(manualLayout=ManualLayout(
+        layoutTarget='inner', xMode='edge', yMode='edge', wMode='edge', hMode='edge',
+        x=0.08, y=0.10, w=0.90, h=0.85))
+    chart.anchor = TwoCellAnchor(
+        _from=AnchorMarker(col=0, colOff=0, row=alert_count_row_1idx, rowOff=0),
+        to=AnchorMarker(col=14, colOff=0, row=expl_row_1idx - 3, rowOff=0))
+    ws.add_chart(chart)
+    logger.info(f"【{lang} BarChart】row {alert_count_row_1idx + 1}~{expl_row_1idx - 2}")
+
+
+def populate_trend(wb, lang, whitelist, current_alerts, prev_alerts):
+    sn = SHEETS[lang]['trend']
+    if sn not in wb.sheetnames:
+        return
+    ws = wb[sn]
+    for mr in list(ws.merged_cells.ranges):
+        if mr.max_row >= 3:
+            ws.unmerge_cells(str(mr))
+    for r in range(3, ws.max_row + 1):
+        for c in range(1, ws.max_column + 1):
+            try:
+                ws.cell(r, c).value = None
+            except AttributeError:
+                pass
+    ws.cell(2, 2).value = '対象' if lang == 'JP' else '对象'
+    ws.cell(2, 3).value = '前月' if lang == 'JP' else '上月'
+    ws.cell(2, 4).value = '今月' if lang == 'JP' else '本月'
+    for idx, (host, _, _, _) in enumerate(whitelist):
+        r = 3 + idx
+        ws.cell(r, 2).value = host
+        prev_c = len(prev_alerts[prev_alerts['告警目标'].astype(str).str.lower() == host.lower()]) if not prev_alerts.empty else 0
+        cur_c = len(current_alerts[current_alerts['告警目标'].astype(str).str.lower() == host.lower()]) if not current_alerts.empty else 0
+        ws.cell(r, 3).value = prev_c
+        ws.cell(r, 4).value = cur_c
+    logger.info(f"【{lang} 推移】{len(whitelist)}对象")
+
+
+def populate_resource_sheet(wb, lang, metric_type, whitelist, data_dir, target_year, target_month):
+    sn = SHEETS[lang][metric_type]
+    if sn not in wb.sheetnames:
+        return
+    ws = wb[sn]
+    label = {'cpu': 'CPU', 'memory': 'Memory', 'disk': 'Disk'}[metric_type]
+    cur_row = RESOURCE_TITLE_START_ROW
+    last_day = calendar.monthrange(target_year, target_month)[1]
+    x_min = to_excel(datetime(target_year, target_month, 1))
+    x_max = to_excel(datetime(target_year, target_month, last_day))
+    for host_idx, (host, account, inst_id, rtype) in enumerate(whitelist):
+        is_rds = (rtype == 'RDS')
+        df = load_monitoring_data(data_dir, account, host, metric_type, is_rds=is_rds)
+        if df.empty or 'datetime' not in df.columns:
+            # 无监控数据则整台跳过(不写标题不占行) -- 如 SQLServer RDS 无 Memory
+            logger.info(f"  [{sn}] {host} ({rtype}): 无{label}监控数据, 跳过")
+            continue
+        ws.cell(cur_row, 2).value = f"■{host}({label}使用率)"
+        if metric_type == 'disk' and '盘符' in df.columns:
+            grp = df.groupby('盘符')['average'].mean()
+            if not grp.empty:
+                df = df[df['盘符'] == grp.idxmax()]
+        # 每主机独立2列: 防数据列重叠覆盖(监控点~360>行间隔18, 共用列会互相覆盖只剩最后主机有数据)
+        data_col = RESOURCE_DATA_START_COL + host_idx * 2
+        ws.cell(cur_row, data_col).value = 'datetime'
+        ws.cell(cur_row, data_col + 1).value = 'average'
+        for pi, (_, pt) in enumerate(df.iterrows()):
+            r = cur_row + 1 + pi
+            dc = ws.cell(r, data_col)
+            dc.value = pt['datetime']
+            dc.number_format = 'm月d日'
+            ws.cell(r, data_col + 1).value = pt.get('average', 0)
+        chart = ScatterChart()
+        chart.title = f"{host} ({label}使用率)"
+        chart.style = 10
+        avg = pd.to_numeric(df['average'], errors='coerce')
+        avg_max = float(avg.max()) if not pd.isna(avg.max()) else 0.0
+        avg_min = float(avg.min()) if not pd.isna(avg.min()) else 0.0
+        y_max = max(5, math.ceil(avg_max / 5) * 5)
+        y_min = math.floor(avg_min / 10) * 10
+        if y_max <= y_min:
+            y_max = y_min + 5
+        chart.y_axis.number_format = '0"%"'
+        chart.y_axis.scaling.min = y_min
+        chart.y_axis.scaling.max = y_max
+        chart.y_axis.majorUnit = 5
+        chart.y_axis.tickLblPos = 'nextTo'
+        chart.y_axis.delete = False
+        N_SEG = 5
+        x_unit = (x_max - x_min) / N_SEG * (1 + 1e-9)
+        chart.x_axis.number_format = 'm月d日'
+        chart.x_axis.scaling.min = x_min
+        chart.x_axis.scaling.max = x_min + N_SEG * x_unit
+        chart.x_axis.majorUnit = x_unit
+        chart.x_axis.majorGridlines = None
+        chart.x_axis.tickLblPos = 'low'
+        chart.x_axis.delete = False
+        chart.legend = None
+        chart.layout = Layout(manualLayout=ManualLayout(
+            layoutTarget='inner', xMode='edge', yMode='edge', wMode='edge', hMode='edge',
+            x=0.1, y=0.10, w=0.85, h=0.85))
+        n_pts = len(df)
+        xvalues = Reference(ws, min_col=data_col, min_row=cur_row + 1, max_row=cur_row + n_pts)
+        yvalues = Reference(ws, min_col=data_col + 1, min_row=cur_row, max_row=cur_row + n_pts)
+        series = Series(yvalues, xvalues, title_from_data=True)
+        series.marker = Marker(symbol='none')
+        series.graphicalProperties = GraphicalProperties()
+        series.graphicalProperties.line = LineProperties(solidFill="4472C4", w=12700)
+        chart.series.append(series)
+        chart.anchor = TwoCellAnchor(
+            _from=AnchorMarker(col=1, colOff=0, row=cur_row, rowOff=0),
+            to=AnchorMarker(col=13, colOff=0, row=cur_row + 15, rowOff=0))
+        ws.add_chart(chart)
+        cur_row += RESOURCE_INTERVAL_ROWS
+    logger.info(f"【{lang} {sn}】{len(whitelist)}主机")
+
+
+def add_above_marker(wb, lang):
+    sn = SHEETS[lang]['disk']
+    if sn not in wb.sheetnames:
+        return
+    ws = wb[sn]
+    last_bullet = None
+    for cell in ws['B']:
+        if isinstance(cell.value, str) and '■' in cell.value:
+            last_bullet = cell.row
+    if last_bullet is None:
+        return
+    r = last_bullet + RESOURCE_INTERVAL_ROWS
+    c = ws.cell(r, 13)
+    c.value = "以上"
+    c.font = Font(name='MS PGothic', size=12)
+    logger.info(f"【{lang} Disk】以上 @ M{r}")
+
+
+# --- 主逻辑 ---
+def build_one(names_row, hosts_df, data, target_year, target_month, today, lang):
+    pk = names_row['Project Key']
+    company = names_row[f'公司名{lang}']
+    system = names_row[f'系统名{lang}']
+    report_name = names_row[f'月报名{lang}']
+    template = names_row[f'模板{lang}']
+    if pd.isna(company) or pd.isna(template) or not str(company).strip() or not str(template).strip():
+        logger.info(f"项目 {pk} [{lang}] 无公司名/模板, 跳过")
+        return None
+    whitelist = get_whitelist_hosts(hosts_df, pk)
+    if not whitelist:
+        logger.warning(f"项目 {pk} 无白名单主机, 跳过")
+        return None
+    wl_names = [h[0] for h in whitelist]
+    accounts = [a for a in str(names_row['资源所属账号']).split('|') if a]
+    cmd_proj = data['cmd_summary'][data['cmd_summary']['资源所属账号'].isin(accounts)].copy() if accounts else pd.DataFrame()
+    ecs_info = {}
+    ecs_proj = data['ecs'][data['ecs']['资源所属账号'].isin(accounts)] if accounts else pd.DataFrame()
+    for _, r in ecs_proj.iterrows():
+        iname = str(r['InstanceName'])
+        ecs_info[iname.lower()] = {
+            'cpu': r.get('CPU(核)'),
+            'mem_gb': int(r['Memory(MB)'] / 1024) if pd.notna(r.get('Memory(MB)')) else ''}
+    # RDS 信息 (rds_op 规格 + rds_cmd 使用率), 按 DBInstanceDescription 匹配
+    rds_info = {}
+    def _v(x):
+        return '-' if (x is None or (isinstance(x, float) and pd.isna(x)) or str(x).strip() in ('', 'nan', 'N/A')) else x
+    if not data['rds_op'].empty and accounts:
+        rds_op_proj = data['rds_op'][data['rds_op']['资源所属账号'].isin(accounts)]
+        rds_cmd_proj = data['rds_cmd'][data['rds_cmd']['资源所属账号'].isin(accounts)] if not data['rds_cmd'].empty else pd.DataFrame()
+        for _, r in rds_op_proj.iterrows():
+            iname = str(r.get('DBInstanceDescription', '') or r.get('DBInstanceId', ''))
+            cmd_row = rds_cmd_proj[rds_cmd_proj['DBInstanceDescription'].astype(str).str.lower() == iname.lower()] if not rds_cmd_proj.empty else pd.DataFrame()
+            cmd = cmd_row.iloc[0] if not cmd_row.empty else pd.Series()
+            rds_info[iname.lower()] = {
+                'cpu': _v(r.get('CPU(核)')), 'mem_gb': _v(r.get('memory(GB)')), 'disk_gb': _v(r.get('disk(GB)')),
+                'cpu_min': _v(cmd.get('CPU最小使用率(%)')), 'cpu_max': _v(cmd.get('CPU最大使用率(%)')), 'cpu_avg': _v(cmd.get('CPU平均使用率(%)')),
+                'mem_min': _v(cmd.get('内存最小使用率(%)')), 'mem_max': _v(cmd.get('内存最大使用率(%)')), 'mem_avg': _v(cmd.get('内存平均使用率(%)')),
+                'disk_max': _v(cmd.get('磁盘最大使用率(%)')),
+            }
+    current_alerts = get_alerts_for_project(data['alert'], pk, wl_names, target_year, target_month)
+    prev_start = datetime(target_year, target_month, 1) - relativedelta(months=1)
+    prev_alerts = get_alerts_for_project(data['alert'], pk, wl_names, prev_start.year, prev_start.month)
+    logger.info(f"项目 {pk} [{lang}]: 白名单{len(wl_names)}台, 今月告警{len(current_alerts)}件, 前月{len(prev_alerts)}件")
+
+    tpl_path = os.path.join(data['template_dir'], str(template))
+    if not os.path.exists(tpl_path):
+        raise FileNotFoundError(f"模板不存在: {tpl_path}")
+    wb = load_workbook(tpl_path)
+    populate_cover(wb, lang, str(company), str(system), str(report_name), target_year, target_month, today)
+    populate_trend(wb, lang, whitelist, current_alerts, prev_alerts)
+    populate_summary(wb, lang, pk, current_alerts, cmd_proj, ecs_info, rds_info, whitelist, target_year, target_month, today)
+    for mt in ['cpu', 'memory', 'disk']:
+        populate_resource_sheet(wb, lang, mt, whitelist, data['data_dir'], target_year, target_month)
+    add_above_marker(wb, lang)
+
+    out_dir = os.path.join(data['output_dir'], pk)
+    os.makedirs(out_dir, exist_ok=True)
+    ym = f"{target_year}{target_month:02d}"
+    suffix = '_JP' if lang == 'JP' else ''
+    out_name = f"【{company}】{report_name}({ym}){suffix}.xlsx"
+    out_path = os.path.join(out_dir, out_name)
+    wb.save(out_path)
+    wb.close()
+    logger.info(f"生成成功: {out_path}")
+    return out_path
 
 
 def main():
     logger.info("=" * 80)
-    logger.info(f"开始执行课金月报生成程序：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-
+    logger.info(f"jira-ch 运维月报生成开始: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     try:
-        # 日期计算
         today = datetime.today()
-        target_date = today.replace(day=1) - relativedelta(days=1)
-        last_month_year = target_date.year
-        last_month = target_date.month
-
-        first_day_last_month = datetime(last_month_year, last_month, 1).strftime("%Y/%m/%d")
-        last_day_last_month_dt = datetime(last_month_year, last_month, 1) + relativedelta(months=1) - relativedelta(
-            days=1)
-        last_day_last_month = last_day_last_month_dt.strftime("%Y/%m/%d")
-        date_range = f"{first_day_last_month}～{last_day_last_month}"
-        third_day_current_month_dt = today.replace(day=3)
-        date_str_d58 = f"{third_day_current_month_dt.year}/{third_day_current_month_dt.month}/{third_day_current_month_dt.day}"
-
-        # 加载数据
+        target_date = today.replace(day=1) - timedelta(days=1)
+        target_year, target_month = target_date.year, target_date.month
+        logger.info(f"目标月份: {target_year}年{target_month}月 (今日 {today.date()})")
         script_dir = os.path.dirname(os.path.abspath(__file__))
-        template_path, output_dir, merged_df, aliyun_bills_by_period, start_period, end_period, rate_dict = load_and_preprocess_data(
-            script_dir, target_date)
-
-        logger.info(f"处理周期：{start_period} ~ {end_period}")
-        logger.info(f"开始生成月报，共 {len(merged_df)} 条数据")
-
-        for idx, row in merged_df.iterrows():
-            logger.info(f"\n--- 处理第 {idx + 1}/{len(merged_df)} 条数据 ---")
-            account = row['资源所属账号']
-            current_tag = row.get('标签')
-            project_key = row.get('Project Key', '未知项目')
-
-            # 创建账号-标签文件夹
-            folder_name_parts = [account]
-            clean_tag = ""
-            if current_tag and pd.notna(current_tag):
-                tag_str = str(current_tag).strip()
-                clean_tag = re.sub(r'[^\w\s-]', '_', tag_str).strip()
-                folder_name_parts.append(clean_tag)
-            folder_name = "-".join(folder_name_parts)
-            output_folder = os.path.join(output_dir, folder_name)
-            os.makedirs(output_folder, exist_ok=True)
-            logger.info(f"输出文件夹：{output_folder}")
-
-            # 筛选账单数据
-            monthly_summary, total_amount, account_details = process_account_bills(account, current_tag,
-                                                                                   aliyun_bills_by_period, start_period,
-                                                                                   end_period)
-            logger.info(f"上月消费：{total_amount:.2f} USD")
-
-            if total_amount == 0.0 and all(v == 0.0 for v in monthly_summary.values()):
-                logger.info(f"无消费数据，跳过 {account}")
-                continue
-
-            # 填充模板
-            current_wb = populate_template(template_path, row, monthly_summary, account_details, date_range,
-                                           date_str_d58, rate_dict, end_period, today)
-
-            # 生成日式文件名
-            company_name_raw = row.get('客户公司名称', '未知公司')
-            company_name_for_file = company_name_raw.replace('   御中', '')
-            year_month_str = f"{last_month_year}年{last_month}月"
-            output_filename = f"【{company_name_for_file}様向け】アリババクラウド課金代行請求明細_{year_month_str}.xlsx"
-            output_path = os.path.join(output_folder, output_filename)
-
-            # 保存文件
-            current_wb.save(output_path)
-            logger.info(f"✅ 报表生成成功：{output_path}")
-            print(
-                f"已生成：{output_path}（项目：{project_key}，账号：{account}，标签：{current_tag if current_tag else '无'}）")
-
-        logger.info("\n" + "=" * 80)
-        logger.info(f"程序执行完成：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-
+        names_df, hosts_df = load_config(script_dir)
+        data = load_all_data(script_dir)
+        for _, nrow in names_df.iterrows():
+            pk = nrow['Project Key']
+            logger.info(f"\n{'='*60}\n处理项目: {pk}")
+            for lang in ['CN', 'JP']:
+                try:
+                    build_one(nrow, hosts_df, data, target_year, target_month, today, lang)
+                except Exception as e:
+                    logger.error(f"项目 {pk} [{lang}] 失败: {e}", exc_info=True)
+        logger.info("全部完成")
     except Exception as e:
-        logger.error(f"程序执行失败：{str(e)}", exc_info=True)
+        logger.error(f"程序失败: {e}", exc_info=True)
 
 
 if __name__ == "__main__":
