@@ -25,40 +25,124 @@ def run_script(script_name):
         return False
 
 
+def check_confirm_balance_csv_has_data():
+    """检查 jira_get_confirm_balance_issue.csv 是否有数据行（除表头外）"""
+    import csv
+    current_dir = os.path.dirname(os.path.abspath(__file__))
+    csv_path = os.path.normpath(os.path.join(current_dir, '../../jira/data/jira_get_confirm_balance_issue.csv'))
+
+    if not os.path.exists(csv_path):
+        return False
+
+    try:
+        with open(csv_path, 'r', encoding='utf-8') as f:
+            reader = csv.reader(f)
+            next(reader, None)  # 跳过表头
+            for row in reader:
+                if row and any(cell.strip() for cell in row):
+                    return True
+    except Exception:
+        return False
+
+    return False
+
+
 def task_logic():
 
     current_dir = os.path.dirname(os.path.abspath(__file__))
 
-    scripts_to_run = [
-        os.path.join(current_dir, "jira_get_resale_business_details.py"),
-        os.path.join(current_dir, "jira_get_account.py"),
-        os.path.join(current_dir, "jira_get_request_type.py"),
-        os.path.join(current_dir, "aliyun_query_balance.py"),
-        os.path.join(current_dir, "aliyun_get_renewal_endtime.py"),
-        os.path.join(current_dir, "jira_get_renewal_issues.py"),
-        os.path.join(current_dir, "jira_get_renewal_sub_issues.py"),
-        os.path.join(current_dir, "jira_create_renewal_issue.py"),
-        os.path.join(current_dir, "jira_get_renewal_issues.py"),
-        os.path.join(current_dir, "jira_get_renewal_sub_issues.py"),
-        os.path.join(current_dir, "aliyun_get_ecs_renewal_price.py"),
-        os.path.join(current_dir, "aliyun_get_rds_renewal_price.py"),
-        os.path.join(current_dir, "aliyun_get_kvstore_renewal_price.py"),
-        os.path.join(current_dir, "aliyun_get_oss_renewal_price.py"),
-        os.path.join(current_dir, "aliyun_get_slb_renewal_price.py"),
-        os.path.join(current_dir, "aliyun_get_eip_renewal_price.py"),
-        os.path.join(current_dir, "aliyun_get_cbs_renewal_price.py"),
-        os.path.join(current_dir, "aliyun_get_cbn_renewal_price.py"),
-        os.path.join(current_dir, "aliyun_get_vpn_renewal_price.py"),
-        os.path.join(current_dir, "aliyun_get_waf_renewal_price.py"),
-        os.path.join(current_dir, "aliyun_get_sas_renewal_price.py"),
-        os.path.join(current_dir, "aliyun_get_hcssgw_cache_renewal_price.py"),
-        os.path.join(current_dir, "aliyun_get_idaas_renewal_price.py"),
-        os.path.join(current_dir, "aliyun_get_dbaudit_renewal_price.py"),
-        os.path.join(current_dir, "aliyun_get_pconn_renewal_price.py"),
-        os.path.join(current_dir, "aliyun_get_bastionhost_renewal_price.py"),
-        os.path.join(current_dir, "aliyun_patch_missing_price.py"),
-        os.path.join(current_dir, "jira_create_confirm_balance_issue.py")
-    ]
+    # 先执行确认余额工单查询
+    get_confirm_balance_script = os.path.join(current_dir, "jira_get_confirm_balance_issue.py")
+    if not os.path.exists(get_confirm_balance_script):
+        return {"code": 500, "msg": f"找不到脚本: {get_confirm_balance_script}"}
+    if not run_script(get_confirm_balance_script):
+        return {"code": 500, "msg": f"脚本执行中断: {get_confirm_balance_script}"}
+
+    # 根据查询结果判断分支
+    has_data = check_confirm_balance_csv_has_data()
+
+    if has_data:
+        # 本月已有确认余额工单 → 走更新状态流程
+        print("📋 检测到本月已存在确认余额工单，执行更新状态流程...")
+        # 删除本月续费询价文件（重新生成最新数据用于对比）
+        from datetime import datetime as _dt
+        _target_month = f"{_dt.now().year}-{_dt.now().month:02d}"
+        _data_dir = os.path.normpath(os.path.join(current_dir, '../../jira/data'))
+        _renewal_csv = os.path.join(_data_dir, f'aliyun_renewal_price_{_target_month}.csv')
+        print(f"🔍 检查续费询价文件: {_renewal_csv}")
+        try:
+            if os.path.exists(_renewal_csv):
+                os.remove(_renewal_csv)
+                print(f"🗑️ 已删除旧续费询价文件: {_renewal_csv}")
+            else:
+                print(f"ℹ️ 文件不存在，无需删除: {_renewal_csv}")
+        except Exception as e:
+            print(f"⚠️ 删除文件失败: {_renewal_csv}, 错误: {str(e)}")
+        scripts_to_run = [
+            os.path.join(current_dir, "jira_get_resale_business_details.py"),
+            os.path.join(current_dir, "jira_get_account.py"),
+            os.path.join(current_dir, "jira_get_request_type.py"),
+            os.path.join(current_dir, "aliyun_query_balance.py"),
+            os.path.join(current_dir, "aliyun_get_renewal_endtime.py"),
+            os.path.join(current_dir, "jira_get_renewal_issues.py"),
+            os.path.join(current_dir, "jira_get_renewal_sub_issues.py"),
+            os.path.join(current_dir, "jira_create_renewal_issue.py"),
+            os.path.join(current_dir, "jira_get_renewal_issues.py"),
+            os.path.join(current_dir, "jira_get_renewal_sub_issues.py"),
+            os.path.join(current_dir, "aliyun_get_ecs_renewal_price.py"),
+            os.path.join(current_dir, "aliyun_get_rds_renewal_price.py"),
+            os.path.join(current_dir, "aliyun_get_kvstore_renewal_price.py"),
+            os.path.join(current_dir, "aliyun_get_oss_renewal_price.py"),
+            os.path.join(current_dir, "aliyun_get_slb_renewal_price.py"),
+            os.path.join(current_dir, "aliyun_get_eip_renewal_price.py"),
+            os.path.join(current_dir, "aliyun_get_cbs_renewal_price.py"),
+            os.path.join(current_dir, "aliyun_get_cbn_renewal_price.py"),
+            os.path.join(current_dir, "aliyun_get_vpn_renewal_price.py"),
+            os.path.join(current_dir, "aliyun_get_waf_renewal_price.py"),
+            os.path.join(current_dir, "aliyun_get_sas_renewal_price.py"),
+            os.path.join(current_dir, "aliyun_get_cmj_renewal_price.py"),
+            os.path.join(current_dir, "aliyun_get_hcssgw_cache_renewal_price.py"),
+            os.path.join(current_dir, "aliyun_get_idaas_renewal_price.py"),
+            os.path.join(current_dir, "aliyun_get_dbaudit_renewal_price.py"),
+            os.path.join(current_dir, "aliyun_get_pconn_renewal_price.py"),
+            os.path.join(current_dir, "aliyun_get_bastionhost_renewal_price.py"),
+            os.path.join(current_dir, "aliyun_patch_missing_price.py"),
+            os.path.join(current_dir, "jira_upstat_confirm_balance_issue.py")
+        ]
+    else:
+        # 本月无确认余额工单 → 走创建流程
+        print("📋 本月暂无确认余额工单，执行创建流程...")
+        scripts_to_run = [
+            os.path.join(current_dir, "jira_get_resale_business_details.py"),
+            os.path.join(current_dir, "jira_get_account.py"),
+            os.path.join(current_dir, "jira_get_request_type.py"),
+            os.path.join(current_dir, "aliyun_query_balance.py"),
+            os.path.join(current_dir, "aliyun_get_renewal_endtime.py"),
+            os.path.join(current_dir, "jira_get_renewal_issues.py"),
+            os.path.join(current_dir, "jira_get_renewal_sub_issues.py"),
+            os.path.join(current_dir, "jira_create_renewal_issue.py"),
+            os.path.join(current_dir, "jira_get_renewal_issues.py"),
+            os.path.join(current_dir, "jira_get_renewal_sub_issues.py"),
+            os.path.join(current_dir, "aliyun_get_ecs_renewal_price.py"),
+            os.path.join(current_dir, "aliyun_get_rds_renewal_price.py"),
+            os.path.join(current_dir, "aliyun_get_kvstore_renewal_price.py"),
+            os.path.join(current_dir, "aliyun_get_oss_renewal_price.py"),
+            os.path.join(current_dir, "aliyun_get_slb_renewal_price.py"),
+            os.path.join(current_dir, "aliyun_get_eip_renewal_price.py"),
+            os.path.join(current_dir, "aliyun_get_cbs_renewal_price.py"),
+            os.path.join(current_dir, "aliyun_get_cbn_renewal_price.py"),
+            os.path.join(current_dir, "aliyun_get_vpn_renewal_price.py"),
+            os.path.join(current_dir, "aliyun_get_waf_renewal_price.py"),
+            os.path.join(current_dir, "aliyun_get_sas_renewal_price.py"),
+            os.path.join(current_dir, "aliyun_get_cmj_renewal_price.py"),
+            os.path.join(current_dir, "aliyun_get_hcssgw_cache_renewal_price.py"),
+            os.path.join(current_dir, "aliyun_get_idaas_renewal_price.py"),
+            os.path.join(current_dir, "aliyun_get_dbaudit_renewal_price.py"),
+            os.path.join(current_dir, "aliyun_get_pconn_renewal_price.py"),
+            os.path.join(current_dir, "aliyun_get_bastionhost_renewal_price.py"),
+            os.path.join(current_dir, "aliyun_patch_missing_price.py"),
+            os.path.join(current_dir, "jira_create_confirm_balance_issue.py")
+        ]
 
     for script in scripts_to_run:
         if not os.path.exists(script):

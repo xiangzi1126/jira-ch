@@ -133,6 +133,34 @@ class AliyunWafRenewalPriceQuery:
             logger.error(f"❌ 读取工单失败: {str(e)}")
         return duration_map
 
+    @staticmethod
+    def load_waf_module_overrides() -> Dict[str, Dict[str, str]]:
+        """加载手动配置的 WAF 实例增值服务模块（包年包月实例 API 无法查询，需手动维护）"""
+        override_csv_path = os.path.normpath(os.path.join(BASE_DIR, '../../jira/config/waf_instance_modules.csv'))
+        overrides = {}
+        if not os.path.exists(override_csv_path):
+            logger.info(f"   [INFO] - 未找到 WAF 实例增值模块配置文件，跳过手动装配。")
+            return overrides
+        try:
+            with open(override_csv_path, 'r', encoding='utf-8-sig') as f:
+                reader = csv.DictReader(f)
+                for row in reader:
+                    instance_id = row.get('instance_id', '').strip()
+                    if not instance_id:
+                        continue
+                    modules = {}
+                    for key, value in row.items():
+                        if key == 'instance_id':
+                            continue
+                        if value and value.strip():
+                            modules[key.strip()] = value.strip()
+                    if modules:
+                        overrides[instance_id] = modules
+            logger.info(f"   [INFO] - 📋 已加载 {len(overrides)} 个 WAF 实例的手动增值模块配置。")
+        except Exception as e:
+            logger.error(f"❌ 读取 WAF 增值模块配置失败: {str(e)}")
+        return overrides
+
     # ================== 核心：WAF 底层探针与 BSS 字典映射 ==================
     @staticmethod
     def fetch_waf_physical_specs(open_config: open_api_models.Config, region_id: str, instance_id: str,
@@ -168,22 +196,30 @@ class AliyunWafRenewalPriceQuery:
                 if not edition:
                     raise ValueError("WAF 3.0 API 返回的数据中不包含 Edition (PackageCode) 信息。")
 
-                # 💡 【核心修复】：严格对齐 BSS 字典中的首字母大写格式 (Basic, Pro, Enterprise)
-                specs['PackageCode'] = edition.capitalize()
+                # 💡 【核心修复】：将 API 返回的 Edition 映射为 BSS 字典的 version 编码
+                # version_3 = 高级版, version_4 = 企业版, version_5 = 旗舰版
+                edition_lower = edition.lower()
+                edition_version_map = {
+                    'pro': 'version_3',
+                    'enterprise': 'version_4',
+                    'ultimate': 'version_5',
+                }
+                if edition_lower in edition_version_map:
+                    specs['PackageCode'] = edition_version_map[edition_lower]
+                elif edition_lower.startswith('version_'):
+                    specs['PackageCode'] = edition_lower
+                else:
+                    raise ValueError(f"WAF 3.0 未知的 Edition 值: [{edition}]，无法映射为 BSS PackageCode。")
 
-                # 💡 【WAF 3.0 深度字典翻译】
+                # 💡 【WAF 3.0 深度字典翻译】按照客服确认的 ModuleList 格式组装
                 details = body3.get('Details', {})
                 if details:
-                    specs['QPSPackage'] = str(details.get('ExtendQps', 0))
                     specs['ExtDomainPackage'] = str(details.get('ExtDomainPackage', 0))
-                    if details.get('LogService'):
-                        specs['LogStorage'] = '3'
-                    # BSS字典要求 boolean 类型也是首字母大写 (True/False)
-                    specs['botWeb'] = 'True' if details.get('BotWeb') else 'False'
-                    specs['botApp'] = 'True' if details.get('BotApp') else 'False'
-                    specs['apisec'] = 'True' if details.get('ApiSec') else 'False'
-                    specs['WafGslb'] = 'True' if details.get('Gslb') else 'False'
-                    specs['bot_version'] = '3'
+                    specs['WafLog'] = 'true' if details.get('LogService') else 'false'
+                    specs['AntiBot'] = 'true' if details.get('BotWeb') else 'false'
+                    specs['AppSdk'] = 'true' if details.get('BotApp') else 'false'
+                    specs['Apisec'] = 'true' if details.get('ApiSec') else 'false'
+                    specs['WafGslb'] = 'true' if details.get('Gslb') else 'false'
 
                 logger.info(f"   [WAF Probe] WAF 3.0 翻译完毕 -> BSS计费指纹: {specs}")
                 return specs
@@ -248,18 +284,24 @@ class AliyunWafRenewalPriceQuery:
             target_pkg_code = specs['PackageCode']
             target_prod_type = specs['ProductType']
 
-            # 初始化基础模块
+            # 初始化基础模块（PackageCode 为必填模块，Config 格式: PackageCode:version_X,Region:xxx）
             module_list_params = [
-                {"Config": f"Region:{target_region}", "ModuleCode": "Region"},
-                {"Config": f"PackageCode:{target_pkg_code}", "ModuleCode": "PackageCode"}
+                {"Config": f"PackageCode:{target_pkg_code},Region:{target_region}", "ModuleCode": "PackageCode"}
             ]
 
             spec_desc = f"架构: {target_prod_type} | 版本: {target_pkg_code}"
 
-            # 💡 【核心：WAF 3.0 附加组件模块装配】
-            if specs.get('IsWaf3'):
-                for bss_code in ['QPSPackage', 'ExtDomainPackage', 'LogStorage', 'botWeb', 'botApp', 'apisec',
-                                 'WafGslb', 'bot_version']:
+            # 💡 【核心：WAF 增值模块装配】
+            # 优先使用手动配置（包年包月实例 API 无法查询增值服务），其次使用 API 探针结果
+            manual_modules = AliyunWafRenewalPriceQuery.load_waf_module_overrides().get(instance_id, {})
+            if manual_modules:
+                logger.info(f"   [手动装配] 实例 {instance_id} 使用配置文件指定的增值模块: {manual_modules}")
+                for mod_code, mod_val in manual_modules.items():
+                    module_list_params.append({"Config": f"{mod_code}:{mod_val}", "ModuleCode": mod_code})
+                    spec_desc += f" | {mod_code}: {mod_val}"
+            elif specs.get('IsWaf3'):
+                # WAF 3.0 可通过 API 探针获取增值服务
+                for bss_code in ['ExtDomainPackage', 'WafLog', 'AntiBot', 'AppSdk', 'Apisec', 'WafGslb']:
                     if bss_code in specs:
                         module_list_params.append({"Config": f"{bss_code}:{specs[bss_code]}", "ModuleCode": bss_code})
                         spec_desc += f" | {bss_code}: {specs[bss_code]}"

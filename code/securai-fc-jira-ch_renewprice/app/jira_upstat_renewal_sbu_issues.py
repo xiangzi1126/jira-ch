@@ -68,6 +68,25 @@ def parse_endtime_to_month(endtime_str):
     return None
 
 
+def get_issue_product_type(jira_url, issue_key, headers, auth):
+    """
+    通过 Jira API 获取工作项的产品类型（customfield_10920）。
+    兼容单值字符串与 {"value": "..."} 结构；获取失败返回空字符串。
+    """
+    logger = logging.getLogger(__name__)
+    try:
+        url = f"{jira_url}/rest/api/3/issue/{issue_key}?fields=customfield_10920"
+        resp = requests.get(url, headers=headers, auth=auth)
+        resp.raise_for_status()
+        val = resp.json().get('fields', {}).get('customfield_10920')
+        if isinstance(val, dict):
+            val = val.get('value', '')
+        return (val or '').strip()
+    except Exception as e:
+        logger.warning(f"获取 Issue {issue_key} 产品类型失败：{e}")
+        return ''
+
+
 def batch_update_jira_status():
     logger = init_logger()
     current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -94,6 +113,18 @@ def batch_update_jira_status():
             "Content-Type": "application/json"
         }
 
+        # 1.1 读取需排除的产品类型（[uprenew_filter] exclude_types）
+        exclude_types = set()
+        try:
+            raw_types = config.get('uprenew_filter', 'exclude_types', fallback='')
+            exclude_types = {t.strip() for t in raw_types.split(',') if t.strip()}
+        except configparser.NoSectionError:
+            logger.warning("配置文件缺少 [uprenew_filter] 段落，跳过产品类型过滤")
+        if exclude_types:
+            logger.info(f"已加载需排除的产品类型（共{len(exclude_types)}个）：{sorted(exclude_types)}")
+        else:
+            logger.info("未配置需排除的产品类型（[uprenew_filter] exclude_types 为空），不做产品类型过滤")
+
         # 2. 读取Jira工作项CSV文件
         jira_issue_path = os.path.join(current_dir, '../../jira/data/jira_get_renewal_sbu_issues.csv')
         jira_issue_path = os.path.normpath(jira_issue_path)
@@ -105,6 +136,8 @@ def batch_update_jira_status():
         target_issues = []
         # 统计本月到期但续费方式非"手动续费"而被跳过的数量
         skipped_by_renew_method = 0
+        # 统计本月到期且手动续费，但产品类型命中排除清单而被跳过的数量
+        skipped_by_product_type = 0
         # 获取当前年月（用于判断是否为本月）
         current_year, current_month = datetime.today().year, datetime.today().month
         logger.info(f"当前年月：{current_year}年{current_month}月，筛选到期时间为本月的Issue")
@@ -116,6 +149,11 @@ def batch_update_jira_status():
             if not all(field in reader.fieldnames for field in required_fields):
                 logger.error("jira_get_renewal_sbu_issues.csv 缺少必要列（Issue Key、到期时间 或 续费方式）")
                 return
+
+            # CSV 是否自带"产品类型"列：有则直接读取，无则通过 Jira API 补取
+            has_product_type_col = '产品类型' in (reader.fieldnames or [])
+            if exclude_types and not has_product_type_col:
+                logger.info("CSV 无「产品类型」列，将通过 Jira API（customfield_10920）实时获取产品类型用于过滤")
 
             for row in reader:
                 issue_key = row['Issue Key'].strip()
@@ -140,6 +178,16 @@ def batch_update_jira_status():
                         skipped_by_renew_method += 1
                         logger.debug(f"Issue {issue_key} 本月到期但续费方式为[{renew_method or '空'}]，非手动续费，跳过")
                         continue
+                    # 新增筛选：产品类型命中排除清单则不加入 target_issues
+                    if exclude_types:
+                        if has_product_type_col:
+                            product_type = row.get('产品类型', '').strip()
+                        else:
+                            product_type = get_issue_product_type(jira_url, issue_key, headers, auth)
+                        if product_type in exclude_types:
+                            skipped_by_product_type += 1
+                            logger.info(f"Issue {issue_key} 产品类型[{product_type}]命中排除清单，跳过，不加入待处理列表")
+                            continue
                     target_issues.append({
                         'issue_key': issue_key,
                         'endtime': endtime_str,
@@ -149,6 +197,8 @@ def batch_update_jira_status():
 
         if skipped_by_renew_method:
             logger.info(f"共 {skipped_by_renew_method} 个本月到期Issue因续费方式非手动续费被跳过")
+        if skipped_by_product_type:
+            logger.info(f"共 {skipped_by_product_type} 个本月到期且手动续费的Issue因产品类型命中排除清单被跳过")
         if not target_issues:
             logger.info(f"未找到到期时间为{current_year}年{current_month}月且续费方式为手动续费的Jira工作项，无需执行状态修改")
             return

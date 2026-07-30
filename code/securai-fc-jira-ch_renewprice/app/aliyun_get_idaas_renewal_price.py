@@ -6,6 +6,7 @@
 2. 【动态过滤】：筛选产品代码包含 'idaas' 的云资源，精准定位身份服务产品。
 3. 【表头自适应】：兼容历史账单中的 `消费金额`、`原价` 等多种表头字段变体。
 4. 【时间修正】：短周期续费强制锁定“系统时间上个月”的已出账单，避免当月账单未生成的报错。
+5. 【时间筛选增强】：自动计算并严格过滤出“下月到期”的资源进行精准询价。
 """
 
 import os
@@ -136,8 +137,13 @@ class AliyunIdaasRenewalPriceQuery:
         last_month_str = (first_day_of_current - timedelta(days=1)).strftime("%Y-%m")
         input_csv_path = os.path.join(DATA_DIR, f'aliyun_renewal_bill_{last_month_str}.csv')
 
+        first_day_of_next_month = (first_day_of_current + timedelta(days=32)).replace(day=1)
+        next_month_str = first_day_of_next_month.strftime("%Y-%m")
+
         current_month_str = today.strftime("%Y-%m")
         output_csv_path = os.path.join(DATA_DIR, f'aliyun_renewal_price_{current_month_str}.csv')
+
+        logger.info(f"📅 全局筛选条件: 仅处理到期时间在 [{next_month_str}] 期间的资源")
 
         if not os.path.exists(input_csv_path):
             logger.error(f"❌ 致命阻断: 未找到前置待续费数据清单 {input_csv_path}。")
@@ -147,15 +153,23 @@ class AliyunIdaasRenewalPriceQuery:
 
         # 按账号归类 IDaaS 资源
         instances_by_account = {}
+        total_count = 0
+        filtered_count = 0
         with open(input_csv_path, 'r', encoding='utf-8-sig') as f:
             for row in csv.DictReader(f):
+                total_count += 1
                 pcode = row.get('产品代码', '').lower().strip()
                 acc = row.get('资源所属账号', '').strip()
+                expire_time_raw = row.get('资源到期时间', '').strip()
+                expire_time_norm = expire_time_raw.replace('/', '-')
 
-                # 专门过滤 IDaaS 产品
+                # 专门过滤 IDaaS 产品 + 下月到期
                 if 'idaas' in pcode:
-                    if acc:
+                    if acc and expire_time_norm.startswith(next_month_str):
                         instances_by_account.setdefault(acc, []).append(row)
+                        filtered_count += 1
+
+        logger.info(f"📊 基础过滤完成：CSV 共扫描 {total_count} 行，筛选出 {filtered_count} 个符合【IDaaS + 下月到期】条件的实例。")
 
         output_fields = ['资源id', '资源所属账号', '资源到期时间', '产品代码', '描述', '原价', '折扣', '货币单位',
                          '最终价']

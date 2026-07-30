@@ -9,6 +9,7 @@
    - ca- 资源：调用 DescribeGatewayCaches 匹配缓存盘，提取真实 CacheType 和 SizeInGB。
 4. 【纯依据-零盲测】：所有提交给 BSS 询价的参数均具备确凿 API 依据，安全阻断一切无依据请求。
 5. 全链路请求与响应采用深度美化打印 (JSON Indent)，提升排错可读性。
+6. 【时间筛选增强】：自动计算并严格过滤出“下月到期”的资源进行精准询价。
 """
 
 import os
@@ -382,8 +383,14 @@ class AliyunHcsSgwRenewalPriceQuery:
         first_day_of_current = today.replace(day=1)
         last_month_str = (first_day_of_current - timedelta(days=1)).strftime("%Y-%m")
         input_csv_path = os.path.join(DATA_DIR, f'aliyun_renewal_bill_{last_month_str}.csv')
+
+        first_day_of_next_month = (first_day_of_current + timedelta(days=32)).replace(day=1)
+        next_month_str = first_day_of_next_month.strftime("%Y-%m")
+
         current_month_str = today.strftime("%Y-%m")
         output_csv_path = os.path.join(DATA_DIR, f'aliyun_renewal_price_{current_month_str}.csv')
+
+        logger.info(f"📅 全局筛选条件: 仅处理到期时间在 [{next_month_str}] 期间的资源")
 
         if not os.path.exists(input_csv_path):
             logger.error(f"❌ 致命阻断: 未找到清单 {input_csv_path}。")
@@ -394,21 +401,31 @@ class AliyunHcsSgwRenewalPriceQuery:
 
         instances_by_account = {}
         account_gw_pools = {}
+        total_count = 0
+        filtered_count = 0
 
         with open(input_csv_path, 'r', encoding='utf-8-sig') as f:
             for row in csv.DictReader(f):
+                total_count += 1
                 iid = row.get('资源id', '').strip()
                 pcode = row.get('产品代码', '').lower().strip()
                 ptype = row.get('产品类型', row.get('ProductType', '')).lower().strip()
                 acc = row.get('资源所属账号', '').strip()
+                expire_time_raw = row.get('资源到期时间', '').strip()
+                expire_time_norm = expire_time_raw.replace('/', '-')
 
                 if pcode in ['hcs_sgw', 'sgw'] and acc:
+                    # 网关查找池不做时间过滤（ca- 缓存盘可能需要穿透查非下月到期的父网关）
                     if iid.startswith('gw-'):
                         account_gw_pools.setdefault(acc, []).append(iid)
 
-                    # 为了避免误伤正常网关，保留全部 sgw 资源的询价
+                    # 实际询价清单：过滤下月到期
                     if ptype == 'hcs_sgw_cache_pre' or iid.startswith('ca-') or iid.startswith('gw-'):
-                        instances_by_account.setdefault(acc, []).append(row)
+                        if expire_time_norm.startswith(next_month_str):
+                            instances_by_account.setdefault(acc, []).append(row)
+                            filtered_count += 1
+
+        logger.info(f"📊 基础过滤完成：CSV 共扫描 {total_count} 行，筛选出 {filtered_count} 个符合【存储网关缓存盘 + 下月到期】条件的实例。")
 
         output_fields = ['资源id', '资源所属账号', '资源到期时间', '产品代码', '描述', '原价', '折扣', '货币单位',
                          '最终价']

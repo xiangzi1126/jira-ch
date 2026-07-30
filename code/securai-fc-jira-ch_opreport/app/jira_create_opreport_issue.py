@@ -7,7 +7,6 @@ from datetime import datetime
 import pandas as pd
 import numpy as np
 import json
-import re  # 新增：用于文件夹名非法字符清理
 
 
 # 增强：处理 JSON 序列化及通用字段转换（修复pandas类型判断错误）
@@ -42,7 +41,7 @@ def init_logger():
     current_dir = os.path.dirname(os.path.abspath(__file__))
     log_dir = os.path.normpath(os.path.join(current_dir, '../../jira/log'))
     os.makedirs(log_dir, exist_ok=True)
-    log_file = os.path.join(log_dir, 'create_report_issue.log')
+    log_file = os.path.join(log_dir, 'create_opreport_issue.log')
     logging.basicConfig(
         level=logging.INFO,
         format='%(asctime)s - %(levelname)s - %(message)s',
@@ -81,13 +80,13 @@ def upload_jira_attachment(jira_domain, issue_key, file_path, api_user, api_toke
         return False
 
 
-def create_monthly_billing_issue():
+def create_monthly_opreport_issue():
     logger.info("=" * 50)
-    logger.info(f"开始执行月报类Jira工作项创建操作（时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}）")
+    logger.info(f"开始执行运维月报类Jira工作项创建操作（时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}）")
 
     # 写死固定配置
-    ISSUE_TYPE_NAME = "月报：课金代行"
-    REQUEST_TYPE_NAME = "月报：课金代行"
+    ISSUE_TYPE_NAME = "月报：运维"
+    REQUEST_TYPE_NAME = "月报：运维"
     logger.info(f"使用固定配置 - 问题类型：{ISSUE_TYPE_NAME}，请求类型：{REQUEST_TYPE_NAME}")
 
     # 读取配置文件
@@ -113,7 +112,7 @@ def create_monthly_billing_issue():
         return
 
     try:
-        # 计算上个月的年月（用于匹配账单和报表文件）
+        # 计算上个月的年月（用于匹配报表文件）
         today = datetime.now()
         if today.month == 1:
             last_month_year = today.year - 1
@@ -125,61 +124,36 @@ def create_monthly_billing_issue():
         target_month_short = f"{last_month_year}{last_month:02d}"  # YYYYMM格式（用于文件名）
         logger.info(f"目标账期：{target_month}（文件名格式：{target_month_short}）")
 
-        # 读取账号映射文件（获取需要创建issue的账号）
-        account_file_path = os.path.normpath(os.path.join(current_dir, '../../jira/data/jira_get_account.csv'))
-        if not os.path.exists(account_file_path):
-            err_msg = f"账号映射文件不存在 - {account_file_path}"
-            logger.error(err_msg)
-            print(err_msg)
-            return
-        account_df = pd.read_csv(account_file_path)
-
-        # 读取转售业务详情文件（用于判断是否有月报）
-        resale_file_path = os.path.normpath(os.path.join(current_dir, '../../jira/data/resale_business_details.csv'))
+        # 读取运维业务详情文件（用于判断是否有月报，并获取项目清单）
+        resale_file_path = os.path.normpath(os.path.join(current_dir, '../../jira/data/op_resale_business_details.csv'))
         if not os.path.exists(resale_file_path):
-            err_msg = f"转售业务详情文件不存在 - {resale_file_path}"
+            err_msg = f"运维业务详情文件不存在 - {resale_file_path}"
             logger.error(err_msg)
             print(err_msg)
             return
         resale_df = pd.read_csv(resale_file_path)
 
-        # 检查必要列
-        required_account_cols = ['资源所属账号', 'Project Key']
-        if '标签' not in account_df.columns:
-            logger.warning("账号映射文件缺少 '标签' 列，已自动添加空标签列。")
-            account_df['标签'] = np.nan  # 确保标签列存在，以便进行组合去重
-
-        if not all(col in account_df.columns for col in required_account_cols):
-            err_msg = f"账号映射文件缺少必要列：{required_account_cols}"
-            logger.error(err_msg)
-            print(err_msg)
-            return
-
-        # 检查转售业务详情文件的必要列
-        required_resale_cols = ['Project Key', '是否有月报']
+        # 检查运维业务详情文件的必要列
+        required_resale_cols = ['Project Key', 'Project Name', '是否有月报']
         if not all(col in resale_df.columns for col in required_resale_cols):
-            err_msg = f"转售业务详情文件缺少必要列：{required_resale_cols}"
+            err_msg = f"运维业务详情文件缺少必要列：{required_resale_cols}"
             logger.error(err_msg)
             print(err_msg)
             return
 
-        # 清洗转售业务详情的列值（去除空格，统一大小写）
+        # 清洗列值（去除空格，统一大小写）
         resale_df['Project Key'] = resale_df['Project Key'].astype(str).str.strip()
+        resale_df['Project Name'] = resale_df['Project Name'].astype(str).str.strip()
         resale_df['是否有月报'] = resale_df['是否有月报'].astype(str).str.strip()
-        # 过滤出有月报的Project Key
-        resale_has_monthly_report = resale_df[resale_df['是否有月报'] == '有']['Project Key'].unique()
-        logger.info(f"转售业务详情中，有月报的Project Key数量：{len(resale_has_monthly_report)}")
 
-        # 过滤账号映射文件：只保留Project Key在有月报列表中的记录
-        account_df['Project Key'] = account_df['Project Key'].astype(str).str.strip()
-        account_df_filtered = account_df[account_df['Project Key'].isin(resale_has_monthly_report)]
-        if account_df_filtered.empty:
-            logger.info("没有找到需要创建issue的账号（所有Project Key都没有月报）")
-            print("没有找到需要创建issue的账号（所有Project Key都没有月报）")
+        # 过滤出有月报的项目（运维月报以 Project Key 为单位，每个项目创建一个issue）
+        projects_df = resale_df[resale_df['是否有月报'] == '有'][['Project Key', 'Project Name']].drop_duplicates(
+            subset=['Project Key'])
+        if projects_df.empty:
+            logger.info("没有找到需要创建issue的项目（所有项目都没有月报）")
+            print("没有找到需要创建issue的项目（所有项目都没有月报）")
             return
-        logger.info(f"过滤后，需要处理的账号记录数：{len(account_df_filtered)}（原记录数：{len(account_df)}）")
-
-        logger.info(f"成功读取账号映射文件，共 {len(account_df)} 条记录，过滤后剩余 {len(account_df_filtered)} 条")
+        logger.info(f"过滤后，需要处理的运维月报项目数：{len(projects_df)}（原记录数：{len(resale_df)}）")
 
         # 读取请求类型映射文件（匹配Request TypeID）
         request_type_file_path = os.path.normpath(os.path.join(current_dir, '../../jira/data/jira_request_type.csv'))
@@ -197,25 +171,48 @@ def create_monthly_billing_issue():
             return
         logger.info(f"成功读取请求类型映射文件，共 {len(request_type_df)} 条记录")
 
-        # ************ 关键修改区域：根据“账号+标签”去重 ************
-        # 去重列表（一个唯一的账号+标签组合创建一个issue）
-        unique_combinations_df = account_df_filtered[['资源所属账号', 'Project Key', '标签']].drop_duplicates()
-        logger.info(f"去重后需处理的唯一组合数（账号+标签）：{len(unique_combinations_df)}")
-
         total_success = 0
         total_fail = 0
+        total_skip = 0
         all_fail_records = []
+        all_skip_records = []
 
-        # 遍历每个唯一的账号+标签组合创建issue
-        for index, row in unique_combinations_df.iterrows():
-            account = row['资源所属账号']
+        # 遍历每个有月报的项目创建issue（运维月报以 Project Key 为单位）
+        for _, row in projects_df.iterrows():
             project_key = row['Project Key']
-            raw_tag = row['标签']
-            tag = raw_tag if pd.notna(raw_tag) else ""
+            project_name = row['Project Name']
 
-            logger.info(f"\n{'=' * 30} 开始处理组合：{account} (标签：{tag if tag else '无标签'}) {'=' * 30}")
+            logger.info(f"\n{'=' * 30} 开始处理项目：{project_key}（{project_name}） {'=' * 30}")
 
-            logger.info(f"账号 {account} 匹配到Project Key：{project_key}")
+            # ================ 先确认当月报表是否已生成（无报表则跳过，不建空工单） ================
+            # 运维月报按 Project Key 归档，与 make_monthly_opreport 输出目录一致
+            folder_path = os.path.normpath(os.path.join(current_dir, '../../jira/monthly_report', project_key))
+            logger.info(f"匹配附件文件夹路径：{folder_path}")
+
+            file_list = []
+            if os.path.isdir(folder_path):
+                for item in os.listdir(folder_path):
+                    # 跳过系统隐藏文件（.DS_Store、Thumbs.db等）和子目录
+                    if item.startswith('.'):
+                        continue
+                    item_full_path = os.path.join(folder_path, item)
+                    if not os.path.isfile(item_full_path):
+                        continue
+                    # 仅上传当月报表（文件名含账期 YYYYMM），避免历史月份报表累积误传
+                    if target_month_short in item:
+                        file_list.append(item_full_path)
+                    else:
+                        logger.info(f"跳过非当月({target_month_short})报表文件：{item}")
+
+            if not file_list:
+                # 无当月报表：项目未纳入报表生成（如 TCHWAF）或当月生成失败，跳过 issue 创建
+                skip_msg = (f"项目 {project_key} 附件文件夹无当月({target_month_short})报表"
+                            f"（文件夹{'不存在' if not os.path.isdir(folder_path) else '无匹配文件'}），跳过 issue 创建")
+                logger.warning(skip_msg)
+                print(f"⚠️  {skip_msg}")
+                total_skip += 1
+                all_skip_records.append(skip_msg)
+                continue
 
             # 匹配Request TypeID
             match_request_type = request_type_df[
@@ -226,20 +223,13 @@ def create_monthly_billing_issue():
                 err_msg = f"项目 {project_key} 未找到请求类型 '{REQUEST_TYPE_NAME}' 对应的ID"
                 logger.warning(err_msg)
                 total_fail += 1
-                all_fail_records.append(f"组合 {account}|{tag} - {err_msg}")
+                all_fail_records.append(f"项目 {project_key} - {err_msg}")
                 continue
             request_type_id = match_request_type['Request TypeID'].values[0]
             logger.info(f"匹配到Request TypeID：{request_type_id}")
 
-            # ************ 摘要标签处理逻辑保留，仅删除原单文件名生成逻辑 ************
-            # 构造包含标签的 Issue 摘要（保证Jira摘要唯一性）
-            tag_suffix_for_summary = ""
-            if tag:
-                # 摘要使用激进清理：:和=和空格都替换为-
-                sanitized_tag_summary = tag.replace(':', '-').replace(' ', '-').replace('=', '-')
-                tag_suffix_for_summary = f"_{sanitized_tag_summary}"
-
-            summary = f"课金月报_{account}_{target_month_short}{tag_suffix_for_summary}"
+            # 构造Issue摘要（运维月报以 Project Key + 账期 唯一标识）
+            summary = f"运维月报_{project_key}_{target_month_short}"
             logger.info(f"创建issue摘要：{summary}")
 
             # 构造Jira请求数据
@@ -261,7 +251,7 @@ def create_monthly_billing_issue():
                                 "content": [
                                     {
                                         "type": "text",
-                                        "text": f"自动创建的{target_month}课金代行月报. 标签信息: {tag if tag else '无'}"
+                                        "text": f"自动创建的{target_month}运维月报. 项目: {project_name}"
                                     }
                                 ]
                             }
@@ -273,8 +263,8 @@ def create_monthly_billing_issue():
             }
             # 输出issue_data完整内容（控制台+日志）
             logger.info(
-                f"组合 {account}|{tag} 待创建的issue_data：\n{json.dumps(issue_data, ensure_ascii=False, indent=2)}")
-            print(f"\n组合 {account}|{tag} 待创建的issue_data：")
+                f"项目 {project_key} 待创建的issue_data：\n{json.dumps(issue_data, ensure_ascii=False, indent=2)}")
+            print(f"\n项目 {project_key} 待创建的issue_data：")
             print(json.dumps(issue_data, ensure_ascii=False, indent=2))
 
             # 发送创建issue请求
@@ -287,52 +277,12 @@ def create_monthly_billing_issue():
                 )
                 response.raise_for_status()
                 issue_key = response.json()["key"]
-                logger.info(f"组合 {account}|{tag} 的issue创建成功，工单号：{issue_key}")
-                print(f"\n组合 {account}|{tag} - 创建成功，工单号：{issue_key}")
+                logger.info(f"项目 {project_key} 的issue创建成功，工单号：{issue_key}")
+                print(f"\n项目 {project_key} - 创建成功，工单号：{issue_key}")
 
-                # ================ 核心修改：批量文件夹附件上传逻辑 ================
-                # 1. 生成目标文件夹名（核心规则：有标签=账号-标签，无标签=账号）
-                if tag:
-                    # 清理Windows/Linux文件夹名非法字符 \ / : * ? " < > |，避免路径报错
-                    sanitized_tag_folder = re.sub(r'[\\/:*?"<>|]', '_', tag).strip()
-                    # 防止标签清理后为空，导致文件夹名出现「账号-」的异常格式
-                    folder_name = f"{account}-{sanitized_tag_folder}" if sanitized_tag_folder else account
-                else:
-                    folder_name = account
-
-                # 2. 拼接文件夹完整路径
-                folder_path = os.path.normpath(os.path.join(current_dir, '../../jira/monthly_report', folder_name))
-                logger.info(f"匹配附件文件夹路径：{folder_path}")
-                print(f"匹配附件文件夹：{folder_path}")
-
-                # 3. 检查文件夹是否存在
-                if not os.path.isdir(folder_path):
-                    logger.warning(f"附件文件夹不存在，跳过上传：{folder_path}")
-                    print(f"⚠️  附件文件夹不存在，无文件可上传")
-                    total_success += 1
-                    continue
-
-                # 4. 遍历文件夹内所有文件（过滤子目录+隐藏文件）
-                file_list = []
-                for item in os.listdir(folder_path):
-                    # 跳过系统隐藏文件（.DS_Store、Thumbs.db等）
-                    if item.startswith('.'):
-                        continue
-                    item_full_path = os.path.join(folder_path, item)
-                    # 只保留文件，跳过子文件夹
-                    if os.path.isfile(item_full_path):
-                        file_list.append(item_full_path)
-
-                # 5. 检查是否有可上传的文件
-                if not file_list:
-                    logger.warning(f"附件文件夹 {folder_path} 内无有效文件，跳过上传")
-                    print(f"⚠️  附件文件夹内无有效文件，跳过上传")
-                    total_success += 1
-                    continue
-
-                # 6. 批量循环上传所有文件
-                logger.info(f"找到 {len(file_list)} 个待上传文件，开始批量上传")
-                print(f"找到 {len(file_list)} 个待上传文件，开始上传：")
+                # ================ 批量上传当月报表（CN/JP 同文件夹内全部当月文件） ================
+                logger.info(f"找到 {len(file_list)} 个当月待上传文件，开始批量上传")
+                print(f"找到 {len(file_list)} 个当月待上传文件，开始上传：")
                 upload_success = 0
                 upload_fail = 0
 
@@ -346,46 +296,56 @@ def create_monthly_billing_issue():
                         upload_fail += 1
                         print(f"  ❌ {file_name} 上传失败")
 
-                # 7. 输出本次批量上传结果
-                logger.info(f"组合 {account}|{tag} 附件批量上传完成：成功{upload_success}个，失败{upload_fail}个")
+                # 输出本次批量上传结果
+                logger.info(f"项目 {project_key} 附件批量上传完成：成功{upload_success}个，失败{upload_fail}个")
                 print(f"\n📦 附件上传完成：成功{upload_success}个，失败{upload_fail}个")
-                # ================ 核心修改结束 ================
+                # ================ 批量上传逻辑结束 ================
 
                 total_success += 1
 
             except requests.exceptions.HTTPError as e:
                 resp_text = response.text if 'response' in locals() else '无'
                 err_msg = f"HTTP错误：{e}，响应：{resp_text[:100]}..."
-                logger.error(f"组合 {account}|{tag} 创建失败：{err_msg}")
-                print(f"\n组合 {account}|{tag} - 创建失败：{err_msg}")
+                logger.error(f"项目 {project_key} 创建失败：{err_msg}")
+                print(f"\n项目 {project_key} - 创建失败：{err_msg}")
                 total_fail += 1
-                all_fail_records.append(f"组合 {account}|{tag} - {err_msg}")
+                all_fail_records.append(f"项目 {project_key} - {err_msg}")
             except Exception as e:
                 err_msg = f"处理异常：{str(e)}"
-                logger.error(f"组合 {account}|{tag} 创建失败：{err_msg}", exc_info=True)
-                print(f"\n组合 {account}|{tag} - 创建失败：{err_msg}")
+                logger.error(f"项目 {project_key} 创建失败：{err_msg}", exc_info=True)
+                print(f"\n项目 {project_key} - 创建失败：{err_msg}")
                 total_fail += 1
-                all_fail_records.append(f"组合 {account}|{tag} - {err_msg}")
+                all_fail_records.append(f"项目 {project_key} - {err_msg}")
 
         # 输出总体处理结果
         logger.info("\n" + "=" * 50)
-        logger.info(f"所有账号处理汇总：")
-        logger.info(f"总账号+标签组合数：{len(unique_combinations_df)}")
+        logger.info(f"所有项目处理汇总：")
+        logger.info(f"总项目数：{len(projects_df)}")
         logger.info(f"成功创建数：{total_success}")
         logger.info(f"创建失败数：{total_fail}")
+        logger.info(f"跳过数（无当月报表）：{total_skip}")
         if all_fail_records:
             logger.info("失败详情：")
             for idx, detail in enumerate(all_fail_records, 1):
                 logger.info(f"{idx}. {detail}")
+        if all_skip_records:
+            logger.info("跳过详情：")
+            for idx, detail in enumerate(all_skip_records, 1):
+                logger.info(f"{idx}. {detail}")
 
         print("\n" + "=" * 50)
-        print(f"所有账号处理汇总：")
-        print(f"总账号+标签组合数：{len(unique_combinations_df)}")
+        print(f"所有项目处理汇总：")
+        print(f"总项目数：{len(projects_df)}")
         print(f"成功创建数：{total_success}")
         print(f"创建失败数：{total_fail}")
+        print(f"跳过数（无当月报表）：{total_skip}")
         if all_fail_records:
             print("失败详情：")
             for idx, detail in enumerate(all_fail_records, 1):
+                print(f"{idx}. {detail}")
+        if all_skip_records:
+            print("跳过详情：")
+            for idx, detail in enumerate(all_skip_records, 1):
                 print(f"{idx}. {detail}")
 
     except Exception as e:
@@ -393,9 +353,9 @@ def create_monthly_billing_issue():
         logger.error(err_msg, exc_info=True)
         print(err_msg)
     finally:
-        logger.info("月报类Jira工作项创建操作流程结束")
+        logger.info("运维月报类Jira工作项创建操作流程结束")
         logger.info("=" * 50 + "\n")
 
 
 if __name__ == "__main__":
-    create_monthly_billing_issue()
+    create_monthly_opreport_issue()

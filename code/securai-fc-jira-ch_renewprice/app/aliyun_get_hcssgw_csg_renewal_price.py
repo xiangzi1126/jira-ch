@@ -7,6 +7,7 @@
 3. 【上海固定透传】：Endpoint 强行固定为上海中心，直接向底层请求网关规格依据。
 4. 【纯依据-完全删除盲测】：彻底剥离盲测穷举和账单透传，所有提交给 BSS 询价的参数均必须具备确凿 API 依据，无依据则安全阻断。
 5. 全链路请求与响应采用深度美化打印 (JSON Indent)，提升排错可读性。
+6. 【时间筛选增强】：自动计算并严格过滤出“下月到期”的资源进行精准询价。
 """
 
 import os
@@ -306,8 +307,14 @@ class AliyunHcsSgwRenewalPriceQuery:
         first_day_of_current = today.replace(day=1)
         last_month_str = (first_day_of_current - timedelta(days=1)).strftime("%Y-%m")
         input_csv_path = os.path.join(DATA_DIR, f'aliyun_renewal_bill_{last_month_str}.csv')
+
+        first_day_of_next_month = (first_day_of_current + timedelta(days=32)).replace(day=1)
+        next_month_str = first_day_of_next_month.strftime("%Y-%m")
+
         current_month_str = today.strftime("%Y-%m")
         output_csv_path = os.path.join(DATA_DIR, f'aliyun_renewal_price_{current_month_str}.csv')
+
+        logger.info(f"📅 全局筛选条件: 仅处理到期时间在 [{next_month_str}] 期间的资源")
 
         if not os.path.exists(input_csv_path):
             logger.error(f"❌ 致命阻断: 未找到清单 {input_csv_path}。")
@@ -317,18 +324,26 @@ class AliyunHcsSgwRenewalPriceQuery:
         duration_map = AliyunHcsSgwRenewalPriceQuery.load_duration_mapping()
 
         instances_by_account = {}
+        total_count = 0
+        filtered_count = 0
         with open(input_csv_path, 'r', encoding='utf-8-sig') as f:
             for row in csv.DictReader(f):
+                total_count += 1
                 iid = row.get('资源id', '').strip()
                 pcode = row.get('产品代码', '').lower().strip()
                 # 💡 提取产品类型，处理字段别名并去空转小写
                 ptype = row.get('产品类型', row.get('ProductType', '')).lower().strip()
                 acc = row.get('资源所属账号', '').strip()
+                expire_time_raw = row.get('资源到期时间', '').strip()
+                expire_time_norm = expire_time_raw.replace('/', '-')
 
-                # 💡 新增条件：严格要求 ptype 必须为 hcs_sgw_csg_pre 才会纳入处理
+                # 💡 新增条件：严格要求 ptype 必须为 hcs_sgw_csg_pre 才会纳入处理 + 下月到期
                 if (pcode in ['hcs_sgw', 'sgw'] or iid.startswith('sgw')) and ptype == 'hcs_sgw_csg_pre':
-                    if acc:
+                    if acc and expire_time_norm.startswith(next_month_str):
                         instances_by_account.setdefault(acc, []).append(row)
+                        filtered_count += 1
+
+        logger.info(f"📊 基础过滤完成：CSV 共扫描 {total_count} 行，筛选出 {filtered_count} 个符合【存储网关(csg) + 下月到期】条件的实例。")
 
         output_fields = ['资源id', '资源所属账号', '资源到期时间', '产品代码', '描述', '原价', '折扣', '货币单位',
                          '最终价']
