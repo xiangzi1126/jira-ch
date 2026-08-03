@@ -156,26 +156,53 @@ def get_jira_renewal_details():
         # 【核心修改】构造JQL：拼接 parent IN 子句
         # 将List转换为 ("KEY-1", "KEY-2") 格式的字符串
         parent_keys_str = '", "'.join(parent_issue_keys)
+        # jql = f'type = "续费明细" AND status = "续费完成" AND parent IN ("{parent_keys_str}")'
         jql = f'type = "续费明细" AND status = "等待续费" AND parent IN ("{parent_keys_str}")'
 
         # 保留原字段查询列表
         fields = "key,customfield_10484,customfield_10487,customfield_10918,customfield_10920,customfield_10488,customfield_10813"
-        params = {
-            "jql": jql,
-            "fields": fields,
-            "maxResults": 1000  # 单次最大查询1000条，可根据需要调整
-        }
 
-        logger.info(f"执行JQL查询：{jql}")
-        # 发送API请求
-        response = requests.get(
-            api_url,
-            params=params,
-            auth=HTTPBasicAuth(user_name, access_token)
-        )
-        response.raise_for_status()
-        data = response.json()
-        issues = data.get('issues', [])
+        # 【关键修复】分页拉取：search/jql 接口在请求多个字段时，单次请求最多只返回约100条
+        # （与传入的 maxResults 无关），isLast=False 时会携带 nextPageToken。
+        # 必须循环翻页，否则超过单页上限的工单会被静默丢弃。
+        issues = []
+        seen_issue_keys = set()
+        next_page_token = None
+        page_idx = 0
+        while True:
+            page_idx += 1
+            params = {
+                "jql": jql,
+                "fields": fields,
+                "maxResults": 1000  # 服务端实际每页上限按请求字段数决定，此处保留原值
+            }
+            if next_page_token:
+                params["nextPageToken"] = next_page_token
+
+            logger.info(f"执行JQL查询（第{page_idx}页）：{jql}")
+            # 发送API请求
+            response = requests.get(
+                api_url,
+                params=params,
+                auth=HTTPBasicAuth(user_name, access_token)
+            )
+            response.raise_for_status()
+            data = response.json()
+            page_issues = data.get('issues', [])
+            logger.info(f"第{page_idx}页返回{len(page_issues)}个工单（isLast={data.get('isLast')}）")
+
+            # 按Issue Key去重后合并
+            for issue in page_issues:
+                if issue["key"] not in seen_issue_keys:
+                    seen_issue_keys.add(issue["key"])
+                    issues.append(issue)
+
+            if data.get('isLast', True):
+                break
+            next_page_token = data.get('nextPageToken')
+            if not next_page_token:
+                logger.warning("isLast=False 但未返回 nextPageToken，停止翻页，可能存在数据遗漏")
+                break
 
         if not issues:
             logger.info("未查询到符合条件的工单")
