@@ -13,7 +13,7 @@ jira-ch make_monthly_opreport.py (同目录兄弟脚本).
   脚本定位填入(DEV_WORKFLOW 模式), 保留模板合并/边框/样式, 不 clear+rebuild.
 - 资源 sheet (CPU/Memory/Disk) 用原生 ScatterChart (非人工的 PNG 图片).
   Disk 每主机 2 图 (系统盘 + 数据盘). NAS sheet 无数据源, 留模板默认(不画图).
-- 封面 A8 复刻人工非标准标题 'SAP系统运维报告书'.
+- 封面 A8 复刻人工两行标题: 首行系统名 'SAP系统', 次行 'YYYY年M月　系统运维报告书'.
 - 纯 openpyxl (FC 无 Excel), 模板0公式, 保留合并, 定位填入+safe_insert_rows.
 
 已知差异 (可接受):
@@ -32,6 +32,8 @@ import logging
 import pandas as pd
 from openpyxl import load_workbook
 from openpyxl.chart import BarChart, ScatterChart, Series, Reference
+from openpyxl.chart.legend import Legend
+from openpyxl.chart.axis import ChartLines
 from openpyxl.chart.marker import Marker
 from openpyxl.chart.layout import Layout, ManualLayout
 from openpyxl.chart.shapes import GraphicalProperties
@@ -48,8 +50,9 @@ from dateutil.relativedelta import relativedelta
 # --- 项目常量 ---
 PROJECT_KEY = 'UNICYSAP'
 COMPANY = '尤妮佳生活用品（中国）有限公司'
-REPORT_NAME = 'SAP系统运维报告书'          # 封面合并标题 (非标准: 系统名行空)
-SYSTEM_NAME = ''                           # 人工月报系统名行留空
+REPORT_NAME = 'SAP系统运维报告书'          # 报告书全名 (文件名/日志用)
+SYSTEM_NAME = 'SAP系统'                    # 封面首行系统名
+COVER_TITLE = '系统运维报告书'             # 封面次行标题 (YYYY年M月　系统运维报告书)
 ACCOUNT = 'unicharm_china'
 TEMPLATE = '尤妮佳SAP运维月报模板.xlsx'
 LANG = 'CN'                                # 仅中文
@@ -78,6 +81,9 @@ RESOURCE_TITLE_START_ROW = 3
 RESOURCE_INTERVAL_ROWS = 15      # CPU/Memory 每主机间隔 (10 主机)
 DISK_INTERVAL_ROWS = 14          # Disk 每图间隔 (系统盘+数据盘 共 20 图)
 RESOURCE_DATA_START_COL = 20     # T列, 每主机独立 2 列防重叠
+SYS_DISK_COLOR = '4472C4'          # 系统盘固定蓝色(沿用单线主色)
+DISK_WARM_COLORS = ['ED7D31', 'FFC000', 'C00000', 'FF6347', 'D2691E', 'FF7C80']  # 数据盘暖色循环
+GRIDLINE_GRAY = 'D9D9D9'        # 资源图 Y 轴水平网格线浅灰
 
 # 资源表列号 (总评, 1-indexed)
 COL_ENV = 1       # A 环境
@@ -250,6 +256,13 @@ def _set_cell(ws, row, col, value):
     c.font = DATA_FONT
 
 
+def _set_res_title(ws, row, display, label):
+    """资源 sheet ■标题(B列): ■{display}({label}使用率), 微软雅黑10 (对齐标准 CN 版)."""
+    c = ws.cell(row, 2)
+    c.value = f"■{display}({label}使用率)"
+    c.font = DATA_FONT
+
+
 def _replace_date_placeholders(ws, target_year, target_month):
     for r in range(1, 3):
         v = ws.cell(r, 1).value
@@ -263,8 +276,8 @@ def populate_cover(wb, company, target_year, target_month, today):
         return
     ws = wb[sn]
     ws.cell(3, 1).value = f"{company}　"
-    # 复刻人工非标准标题: 系统名行空, 'SAP系统运维报告书' 作合并标题
-    ws.cell(8, 1).value = f"\n{target_year}年{target_month:02d}月　\n{REPORT_NAME}"
+    # 复刻人工两行标题: 首行系统名, 次行 'YYYY年M月　系统运维报告书'
+    ws.cell(8, 1).value = f"{SYSTEM_NAME}\n{target_year}年{target_month}月　{COVER_TITLE}"
     ws.cell(29, 1).value = (f"\n制作日期：{today.year}/{today.month}/{today.day}\n"
                             f"赛客锐云计算信息技术（大连）有限公司")
     logger.info(f"【封面】{company} / {REPORT_NAME}")
@@ -526,6 +539,7 @@ def _add_scatter_chart(ws, title, cur_row, interval, data_col, df, target_year, 
     chart.y_axis.majorUnit = 5
     chart.y_axis.tickLblPos = 'nextTo'
     chart.y_axis.delete = False
+    chart.y_axis.majorGridlines = ChartLines(spPr=GraphicalProperties(ln=LineProperties(solidFill=GRIDLINE_GRAY)))
     _chart_x_axis(chart, target_year, target_month)
     chart.legend = None
     chart.layout = Layout(manualLayout=ManualLayout(
@@ -545,6 +559,69 @@ def _add_scatter_chart(ws, title, cur_row, interval, data_col, df, target_year, 
     ws.add_chart(chart)
 
 
+def _write_disk_multiline_data(ws, cur_row, data_col, pivot):
+    """共享 datetime 列 + N 盘 average 列(表头=盘符, 供图例 title_from_data).
+    pivot: index=datetime, columns=盘符(已按 系统盘在前 排序), values=average."""
+    ws.cell(cur_row, data_col).value = 'datetime'
+    for i, pf in enumerate(pivot.columns):
+        ws.cell(cur_row, data_col + 1 + i).value = str(pf)
+    for pi, (dt, row) in enumerate(pivot.iterrows()):
+        r = cur_row + 1 + pi
+        dc = ws.cell(r, data_col)
+        dc.value = dt
+        dc.number_format = 'm月d日'
+        for i, pf in enumerate(pivot.columns):
+            v = row[pf]
+            ws.cell(r, data_col + 1 + i).value = (None if pd.isna(v) else float(v))
+
+
+def _add_scatter_chart_multi(ws, title, cur_row, interval, data_col, pivot, target_year, target_month):
+    """一张多线 ScatterChart: 每盘一条线, 系统盘蓝/数据盘暖色, 共享 X, 开图例."""
+    chart = ScatterChart()
+    chart.title = title
+    chart.style = 10
+    vals = pd.to_numeric(pd.Series(pivot.to_numpy().ravel()), errors='coerce').dropna()
+    avg_max = float(vals.max()) if not vals.empty else 0.0
+    avg_min = float(vals.min()) if not vals.empty else 0.0
+    y_max = max(5, math.ceil(avg_max / 5) * 5)
+    y_min = math.floor(avg_min / 10) * 10
+    if y_max <= y_min:
+        y_max = y_min + 5
+    chart.y_axis.number_format = '0"%"'
+    chart.y_axis.scaling.min = y_min
+    chart.y_axis.scaling.max = y_max
+    chart.y_axis.majorUnit = 5
+    chart.y_axis.tickLblPos = 'nextTo'
+    chart.y_axis.delete = False
+    chart.y_axis.majorGridlines = ChartLines(spPr=GraphicalProperties(ln=LineProperties(solidFill=GRIDLINE_GRAY)))
+    _chart_x_axis(chart, target_year, target_month)
+    chart.legend = Legend()
+    chart.legend.position = 'r'                       # 右侧图例; 盘符长可改 'b'
+    chart.layout = Layout(manualLayout=ManualLayout(
+        layoutTarget='inner', xMode='edge', yMode='edge', wMode='edge', hMode='edge',
+        x=0.08, y=0.10, w=0.72, h=0.85))              # 留右 0.2 给图例
+    n_pts = len(pivot)
+    xvalues = Reference(ws, min_col=data_col, min_row=cur_row + 1, max_row=cur_row + n_pts)
+    data_color_i = 0
+    for i, pf in enumerate(pivot.columns):
+        col = data_col + 1 + i
+        yvalues = Reference(ws, min_col=col, min_row=cur_row, max_row=cur_row + n_pts)
+        series = Series(yvalues, xvalues, title_from_data=True)
+        series.marker = Marker(symbol='none')
+        series.graphicalProperties = GraphicalProperties()
+        if _is_system_disk(pf):
+            color = SYS_DISK_COLOR
+        else:
+            color = DISK_WARM_COLORS[data_color_i % len(DISK_WARM_COLORS)]
+            data_color_i += 1
+        series.graphicalProperties.line = LineProperties(solidFill=color, w=12700)
+        chart.series.append(series)
+    chart.anchor = TwoCellAnchor(
+        _from=AnchorMarker(col=1, colOff=0, row=cur_row, rowOff=0),
+        to=AnchorMarker(col=13, colOff=0, row=cur_row + interval - 1, rowOff=0))
+    ws.add_chart(chart)
+
+
 def _write_series_data(ws, cur_row, data_col, df):
     """写 datetime + average 两列作图数据源 (每主机独立 2 列防重叠覆盖)."""
     ws.cell(cur_row, data_col).value = 'datetime'
@@ -558,7 +635,7 @@ def _write_series_data(ws, cur_row, data_col, df):
 
 
 def populate_resource_sheet(wb, metric_type, hosts, data_dir, target_year, target_month):
-    """CPU/Memory: 每主机 1 图; Disk: 每主机 2 图 (系统盘 + 数据盘)."""
+    """CPU/Memory: 每主机 1 图; Disk: 每主机 1 张多线图 (系统盘蓝 + 数据盘暖色, 共享 X)."""
     sn = SHEETS[LANG][metric_type]
     if sn not in wb.sheetnames:
         return
@@ -566,39 +643,46 @@ def populate_resource_sheet(wb, metric_type, hosts, data_dir, target_year, targe
     label = {'cpu': 'CPU', 'memory': 'Memory', 'disk': 'Disk'}[metric_type]
     cur_row = RESOURCE_TITLE_START_ROW
     interval = DISK_INTERVAL_ROWS if metric_type == 'disk' else RESOURCE_INTERVAL_ROWS
-    cmd_proj = wb._cmd_proj  # 由 build_one 注入 (Disk 选最大数据盘用)
-    ecs_info = wb._ecs_info
+    cur_data_col = RESOURCE_DATA_START_COL   # Disk 多线按盘数推进; CPU/Memory 仍用 host_idx*2
     for host_idx, (display, instance, inst_id, env, account) in enumerate(hosts):
         df = load_monitoring_data(data_dir, account, instance, metric_type)
         if df.empty or 'datetime' not in df.columns:
             logger.info(f"  [{sn}] {display} ({instance}): 无{label}监控数据, 跳过")
             continue
+        # 只取目标月: 监控CSV常含上月+本月(如06+07), X轴按目标月, 非目标月点落轴外不显示
+        _dt = df['datetime']
+        df = df[(_dt.dt.year == target_year) & (_dt.dt.month == target_month)].copy()
+        if df.empty:
+            logger.info(f"  [{sn}] {display} ({instance}): 目标月{target_year}-{target_month:02d}无{label}数据, 跳过")
+            continue
         if metric_type == 'disk':
-            # 系统盘 + 数据盘 各 1 图
-            sys_mask = df['盘符'].astype(str).apply(_is_system_disk) if '盘符' in df.columns else pd.Series([False]*len(df))
-            sys_df = df[sys_mask]
-            # 数据盘 = cmd 中最大的非系统盘
-            _, data_disks, _ = _host_disk_info(cmd_proj, instance, ecs_info)
-            largest_data_panfu = None
-            if data_disks:
-                largest_data_panfu = max(data_disks, key=lambda d: _to_float(d[1]))[0]
-            data_df = df[df['盘符'].astype(str) == str(largest_data_panfu)] if largest_data_panfu and '盘符' in df.columns else pd.DataFrame()
-            # 系统盘图
-            if not sys_df.empty:
-                ws.cell(cur_row, 2).value = f"{display}(系统盘)"
-                data_col = RESOURCE_DATA_START_COL + host_idx * 2
-                _write_series_data(ws, cur_row, data_col, sys_df)
-                _add_scatter_chart(ws, f"{display}(系统盘)（{label}使用率）", cur_row, interval, data_col, sys_df, target_year, target_month)
+            if '盘符' not in df.columns:
+                # 无盘符列 -> 单线兜底(整 df 当 1 条线)
+                _set_res_title(ws, cur_row, display, label)
+                _write_series_data(ws, cur_row, cur_data_col, df)
+                _add_scatter_chart(ws, f"{display}（{label}使用率）", cur_row, interval,
+                                   cur_data_col, df, target_year, target_month)
                 cur_row += interval
-            # 数据盘图
-            if not data_df.empty:
-                ws.cell(cur_row, 2).value = f"{display}(数据盘)"
-                data_col = RESOURCE_DATA_START_COL + host_idx * 2
-                _write_series_data(ws, cur_row, data_col, data_df)
-                _add_scatter_chart(ws, f"{display}(数据盘)（{label}使用率）", cur_row, interval, data_col, data_df, target_year, target_month)
+                cur_data_col += 2
+            else:
+                df = df.dropna(subset=['盘符']).copy()
+                df['average'] = pd.to_numeric(df['average'], errors='coerce')
+                pivot = (df.pivot_table(index='datetime', columns='盘符', values='average',
+                                        aggfunc='mean').sort_index())
+                if pivot.empty:
+                    logger.info(f"  [{sn}] {display} ({instance}): 盘符 pivot 为空, 跳过")
+                    continue
+                sys_p = [p for p in pivot.columns if _is_system_disk(p)]
+                data_p = [p for p in pivot.columns if not _is_system_disk(p)]
+                pivot = pivot[sys_p + data_p]          # 系统盘在前 -> 蓝色优先
+                _set_res_title(ws, cur_row, display, label)
+                _write_disk_multiline_data(ws, cur_row, cur_data_col, pivot)
+                _add_scatter_chart_multi(ws, f"{display}（{label}使用率）", cur_row, interval,
+                                         cur_data_col, pivot, target_year, target_month)
                 cur_row += interval
+                cur_data_col += 1 + len(pivot.columns)   # 1 共享 X + N 盘
         else:
-            ws.cell(cur_row, 2).value = display
+            _set_res_title(ws, cur_row, display, label)
             data_col = RESOURCE_DATA_START_COL + host_idx * 2
             _write_series_data(ws, cur_row, data_col, df)
             _add_scatter_chart(ws, f"{display}（{label}使用率）", cur_row, interval, data_col, df, target_year, target_month)
@@ -649,8 +733,6 @@ def build_one(hosts, data, target_year, target_month, today):
     if not os.path.exists(tpl_path):
         raise FileNotFoundError(f"模板不存在: {tpl_path}")
     wb = load_workbook(tpl_path)
-    wb._cmd_proj = cmd_proj       # 透传给 populate_resource_sheet
-    wb._ecs_info = ecs_info
     populate_cover(wb, COMPANY, target_year, target_month, today)
     populate_trend(wb, hosts, current_alerts, prev_alerts)
     populate_summary(wb, current_alerts, cmd_proj, ecs_info, hosts, target_year, target_month, today)

@@ -15,3 +15,13 @@ __pycache__/
 
 # 各 FC app 本地运行日志
 code/securai-fc-jira-ch_opreport/log/
+
+# FC 依赖层打包(数百M二进制,不入库)
+pags/
+pags.zip
+
+# 本地工具状态
+.workbuddy/
+
+# 临时测试/运维产物(含客户内网IP等敏感信息,不入库)
+code/test/

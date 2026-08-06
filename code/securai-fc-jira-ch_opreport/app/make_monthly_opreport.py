@@ -21,6 +21,8 @@ import logging
 import pandas as pd
 from openpyxl import load_workbook
 from openpyxl.chart import BarChart, ScatterChart, Series, Reference
+from openpyxl.chart.legend import Legend
+from openpyxl.chart.axis import ChartLines
 from openpyxl.chart.marker import Marker
 from openpyxl.chart.layout import Layout, ManualLayout
 from openpyxl.chart.shapes import GraphicalProperties
@@ -81,6 +83,9 @@ LAYOUT = {
 RESOURCE_TITLE_START_ROW = 3
 RESOURCE_INTERVAL_ROWS = 18
 RESOURCE_DATA_START_COL = 20  # T列
+SYS_DISK_COLOR = '4472C4'          # 系统盘固定蓝(Disk 多线图)
+DISK_WARM_COLORS = ['ED7D31', 'FFC000', 'C00000', 'FF6347', 'D2691E', 'FF7C80']  # 数据盘暖色循环
+GRIDLINE_GRAY = 'D9D9D9'           # 资源图 Y 轴水平网格线浅灰
 
 
 def init_logger():
@@ -361,9 +366,10 @@ def _fill_resource_table(ws, lang, layout, cmd_proj, ecs_info, rds_info, whiteli
             ws.cell(r, 14).value = '-'
             ws.cell(r, 15).value = '-'
     logger.info(f"【{lang} 资源表】{n}台主机")
-    # 格式化资源表 (所有边框+居中+Microsoft YaHei UI 10) - 仅资源表区, 之后部分保持模板
-    hdr_row = L['table_header_row'] + offset
-    for r in range(hdr_row, server_row + n):
+    # 格式化资源表「数据行」(边框+居中+Microsoft YaHei UI 10). 表头行不动:
+    # 模板里 总评 资源表表头是白字蓝底(theme0 + FF0070C0), 若从 table_header_row 起覆盖
+    # RES_FONT(黑色) 会把白字刷成黑字. 故仅格式化 server_row 起的数据行, 表头保留模板样式.
+    for r in range(server_row, server_row + n):
         for c in range(1, 16):  # A~O
             try:
                 cell = ws.cell(r, c)
@@ -504,6 +510,85 @@ def populate_trend(wb, lang, whitelist, current_alerts, prev_alerts):
     logger.info(f"【{lang} 推移】{len(whitelist)}对象")
 
 
+def _chart_x_axis(chart, target_year, target_month):
+    """ScatterChart X 轴: 数值轴(日期序列号), 首尾固定 5 等分, 关竖向网格, 无标题."""
+    last_day = calendar.monthrange(target_year, target_month)[1]
+    x_min = to_excel(datetime(target_year, target_month, 1))
+    x_max = to_excel(datetime(target_year, target_month, last_day))
+    N_SEG = 5
+    x_unit = (x_max - x_min) / N_SEG * (1 + 1e-9)
+    chart.x_axis.number_format = 'm月d日'
+    chart.x_axis.scaling.min = x_min
+    chart.x_axis.scaling.max = x_min + N_SEG * x_unit
+    chart.x_axis.majorUnit = x_unit
+    chart.x_axis.majorGridlines = None
+    chart.x_axis.tickLblPos = 'low'
+    chart.x_axis.delete = False
+
+
+def _write_disk_multiline_data(ws, cur_row, data_col, pivot):
+    """共享 datetime 列 + N 盘 average 列(表头=盘符, 供图例 title_from_data).
+    pivot: index=datetime, columns=盘符(已按 系统盘在前 排序), values=average."""
+    ws.cell(cur_row, data_col).value = 'datetime'
+    for i, pf in enumerate(pivot.columns):
+        ws.cell(cur_row, data_col + 1 + i).value = str(pf)
+    for pi, (dt, row) in enumerate(pivot.iterrows()):
+        r = cur_row + 1 + pi
+        dc = ws.cell(r, data_col)
+        dc.value = dt
+        dc.number_format = 'm月d日'
+        for i, pf in enumerate(pivot.columns):
+            v = row[pf]
+            ws.cell(r, data_col + 1 + i).value = (None if pd.isna(v) else float(v))
+
+
+def _add_scatter_chart_multi(ws, title, cur_row, data_col, pivot, target_year, target_month):
+    """一张多线 ScatterChart: 每盘一条线, 系统盘蓝/数据盘暖色, 共享 X, 开图例, Y 轴浅灰网格."""
+    chart = ScatterChart()
+    chart.title = title
+    chart.style = 10
+    vals = pd.to_numeric(pd.Series(pivot.to_numpy().ravel()), errors='coerce').dropna()
+    avg_max = float(vals.max()) if not vals.empty else 0.0
+    avg_min = float(vals.min()) if not vals.empty else 0.0
+    y_max = max(5, math.ceil(avg_max / 5) * 5)
+    y_min = math.floor(avg_min / 10) * 10
+    if y_max <= y_min:
+        y_max = y_min + 5
+    chart.y_axis.number_format = '0"%"'
+    chart.y_axis.scaling.min = y_min
+    chart.y_axis.scaling.max = y_max
+    chart.y_axis.majorUnit = 5
+    chart.y_axis.tickLblPos = 'nextTo'
+    chart.y_axis.delete = False
+    chart.y_axis.majorGridlines = ChartLines(spPr=GraphicalProperties(ln=LineProperties(solidFill=GRIDLINE_GRAY)))
+    _chart_x_axis(chart, target_year, target_month)
+    chart.legend = Legend()
+    chart.legend.position = 'r'                       # 右侧图例; 盘符长可改 'b'
+    chart.layout = Layout(manualLayout=ManualLayout(
+        layoutTarget='inner', xMode='edge', yMode='edge', wMode='edge', hMode='edge',
+        x=0.08, y=0.10, w=0.72, h=0.85))              # 留右 0.2 给图例
+    n_pts = len(pivot)
+    xvalues = Reference(ws, min_col=data_col, min_row=cur_row + 1, max_row=cur_row + n_pts)
+    data_color_i = 0
+    for i, pf in enumerate(pivot.columns):
+        col = data_col + 1 + i
+        yvalues = Reference(ws, min_col=col, min_row=cur_row, max_row=cur_row + n_pts)
+        series = Series(yvalues, xvalues, title_from_data=True)
+        series.marker = Marker(symbol='none')
+        series.graphicalProperties = GraphicalProperties()
+        if _is_system_disk(pf):
+            color = SYS_DISK_COLOR
+        else:
+            color = DISK_WARM_COLORS[data_color_i % len(DISK_WARM_COLORS)]
+            data_color_i += 1
+        series.graphicalProperties.line = LineProperties(solidFill=color, w=12700)
+        chart.series.append(series)
+    chart.anchor = TwoCellAnchor(
+        _from=AnchorMarker(col=1, colOff=0, row=cur_row, rowOff=0),
+        to=AnchorMarker(col=13, colOff=0, row=cur_row + 15, rowOff=0))
+    ws.add_chart(chart)
+
+
 def populate_resource_sheet(wb, lang, metric_type, whitelist, data_dir, target_year, target_month):
     sn = SHEETS[lang][metric_type]
     if sn not in wb.sheetnames:
@@ -511,9 +596,7 @@ def populate_resource_sheet(wb, lang, metric_type, whitelist, data_dir, target_y
     ws = wb[sn]
     label = {'cpu': 'CPU', 'memory': 'Memory', 'disk': 'Disk'}[metric_type]
     cur_row = RESOURCE_TITLE_START_ROW
-    last_day = calendar.monthrange(target_year, target_month)[1]
-    x_min = to_excel(datetime(target_year, target_month, 1))
-    x_max = to_excel(datetime(target_year, target_month, last_day))
+    cur_data_col = RESOURCE_DATA_START_COL   # Disk 多线按盘数推进; CPU/Memory 仍用 host_idx*2
     for host_idx, (host, account, inst_id, rtype) in enumerate(whitelist):
         is_rds = (rtype == 'RDS')
         df = load_monitoring_data(data_dir, account, host, metric_type, is_rds=is_rds)
@@ -521,13 +604,34 @@ def populate_resource_sheet(wb, lang, metric_type, whitelist, data_dir, target_y
             # 无监控数据则整台跳过(不写标题不占行) -- 如 SQLServer RDS 无 Memory
             logger.info(f"  [{sn}] {host} ({rtype}): 无{label}监控数据, 跳过")
             continue
-        ws.cell(cur_row, 2).value = f"■{host}({label}使用率)"
+        # 只取目标月: 监控CSV常含上月+本月(如06+07), X轴按目标月, 非目标月点落轴外不显示
+        _dt = df['datetime']
+        df = df[(_dt.dt.year == target_year) & (_dt.dt.month == target_month)].copy()
+        if df.empty:
+            logger.info(f"  [{sn}] {host} ({rtype}): 目标月{target_year}-{target_month:02d}无{label}数据, 跳过")
+            continue
+        # Disk 多线: 按 盘符 pivot 全盘(系统盘蓝+数据盘暖色, 共享X, 开图例); 其余单线
         if metric_type == 'disk' and '盘符' in df.columns:
-            grp = df.groupby('盘符')['average'].mean()
-            if not grp.empty:
-                df = df[df['盘符'] == grp.idxmax()]
-        # 每主机独立2列: 防数据列重叠覆盖(监控点~360>行间隔18, 共用列会互相覆盖只剩最后主机有数据)
-        data_col = RESOURCE_DATA_START_COL + host_idx * 2
+            d = df.dropna(subset=['盘符']).copy()
+            d['average'] = pd.to_numeric(d['average'], errors='coerce')
+            pivot = (d.pivot_table(index='datetime', columns='盘符', values='average',
+                                   aggfunc='mean').sort_index())
+            if pivot.empty:
+                logger.info(f"  [{sn}] {host}: 盘符 pivot 为空, 跳过")
+                continue
+            sys_p = [p for p in pivot.columns if _is_system_disk(p)]
+            data_p = [p for p in pivot.columns if not _is_system_disk(p)]
+            pivot = pivot[sys_p + data_p]          # 系统盘在前 -> 蓝色优先
+            ws.cell(cur_row, 2).value = f"■{host}({label}使用率)"
+            _write_disk_multiline_data(ws, cur_row, cur_data_col, pivot)
+            _add_scatter_chart_multi(ws, f"{host} ({label}使用率)", cur_row, cur_data_col,
+                                     pivot, target_year, target_month)
+            cur_row += RESOURCE_INTERVAL_ROWS
+            cur_data_col += 1 + len(pivot.columns)   # 1 共享 X + N 盘
+            continue
+        # 单线(CPU/Memory, 或 Disk 无盘符的 RDS): 用统一列游标 cur_data_col, 防与磁盘多线块撞列覆盖
+        ws.cell(cur_row, 2).value = f"■{host}({label}使用率)"
+        data_col = cur_data_col
         ws.cell(cur_row, data_col).value = 'datetime'
         ws.cell(cur_row, data_col + 1).value = 'average'
         for pi, (_, pt) in enumerate(df.iterrows()):
@@ -552,15 +656,8 @@ def populate_resource_sheet(wb, lang, metric_type, whitelist, data_dir, target_y
         chart.y_axis.majorUnit = 5
         chart.y_axis.tickLblPos = 'nextTo'
         chart.y_axis.delete = False
-        N_SEG = 5
-        x_unit = (x_max - x_min) / N_SEG * (1 + 1e-9)
-        chart.x_axis.number_format = 'm月d日'
-        chart.x_axis.scaling.min = x_min
-        chart.x_axis.scaling.max = x_min + N_SEG * x_unit
-        chart.x_axis.majorUnit = x_unit
-        chart.x_axis.majorGridlines = None
-        chart.x_axis.tickLblPos = 'low'
-        chart.x_axis.delete = False
+        chart.y_axis.majorGridlines = ChartLines(spPr=GraphicalProperties(ln=LineProperties(solidFill=GRIDLINE_GRAY)))
+        _chart_x_axis(chart, target_year, target_month)
         chart.legend = None
         chart.layout = Layout(manualLayout=ManualLayout(
             layoutTarget='inner', xMode='edge', yMode='edge', wMode='edge', hMode='edge',
@@ -578,6 +675,7 @@ def populate_resource_sheet(wb, lang, metric_type, whitelist, data_dir, target_y
             to=AnchorMarker(col=13, colOff=0, row=cur_row + 15, rowOff=0))
         ws.add_chart(chart)
         cur_row += RESOURCE_INTERVAL_ROWS
+        cur_data_col += 2
     logger.info(f"【{lang} {sn}】{len(whitelist)}主机")
 
 
@@ -659,8 +757,7 @@ def build_one(names_row, hosts_df, data, target_year, target_month, today, lang)
     out_dir = os.path.join(data['output_dir'], pk)
     os.makedirs(out_dir, exist_ok=True)
     ym = f"{target_year}{target_month:02d}"
-    suffix = '_JP' if lang == 'JP' else ''
-    out_name = f"【{company}】{report_name}({ym}){suffix}.xlsx"
+    out_name = f"【{company}】{report_name}({ym}).xlsx"
     out_path = os.path.join(out_dir, out_name)
     wb.save(out_path)
     wb.close()

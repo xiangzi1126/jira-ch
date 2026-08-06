@@ -131,7 +131,7 @@ def delete_old_data_files() -> Tuple[int, int]:
 
 def delete_monthly_report_files() -> Tuple[int, int]:
     """
-    删除../../jira/monthly_report下除了"课金月报模板"开头的其余所有文件及文件夹
+    删除../../jira/monthly_report下除了包含"月报模板"的其余所有文件及文件夹
 
     返回: (删除文件数, 跳过文件数)
     """
@@ -144,12 +144,12 @@ def delete_monthly_report_files() -> Tuple[int, int]:
         logger.warning(f"⚠️  monthly_report目录不存在：{report_dir}，跳过此步骤")
         return 0, 0
 
-    logger.info(f"开始扫描monthly_report目录：{report_dir}，保留'课金月报模板'开头的文件及文件夹")
+    logger.info(f"开始扫描monthly_report目录：{report_dir}，保留包含'月报模板'的文件及文件夹")
     for filename in os.listdir(report_dir):
         file_path = os.path.normpath(os.path.join(report_dir, filename))
 
-        # 判断是否以"课金月报模板"开头
-        if filename.startswith('课金月报模板'):
+        # 判断是否包含"月报模板"
+        if '月报模板' in filename:
             skipped_count += 1
             logger.debug(f"跳过保留项：{filename}")
             continue
@@ -185,7 +185,7 @@ def main():
     print(f"清理规则：")
     print(f"  1. 删除../../jira/log下所有文件（跳过当前日志）")
     print(f"  2. 删除../../jira/data下{get_two_years_ago()}年及更早的年月格式CSV")
-    print(f"  3. 删除../../jira/monthly_report下除'课金月报模板'开头的所有文件及文件夹")
+    print(f"  3. 删除../../jira/monthly_report下除包含'月报模板'的所有文件及文件夹")
     print("=" * 80)
 
     # 总统计
