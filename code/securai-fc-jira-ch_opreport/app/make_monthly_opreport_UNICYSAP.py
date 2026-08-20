@@ -690,25 +690,6 @@ def populate_resource_sheet(wb, metric_type, hosts, data_dir, target_year, targe
     logger.info(f"【{sn}】{len(hosts)} 主机")
 
 
-def add_above_marker(wb):
-    """Disk sheet 末尾 M 列写 '以上' (最后一个含■的 sheet 的 B 列最后■格 + interval)."""
-    sn = SHEETS[LANG]['disk']
-    if sn not in wb.sheetnames:
-        return
-    ws = wb[sn]
-    last_bullet = None
-    for cell in ws['B']:
-        if isinstance(cell.value, str) and cell.value.strip():
-            last_bullet = cell.row       # Disk 标题无■, 取最后一个非空标题行
-    if last_bullet is None:
-        return
-    r = last_bullet + DISK_INTERVAL_ROWS
-    c = ws.cell(r, 13)
-    c.value = "以上"
-    c.font = Font(name='Microsoft YaHei', size=12)
-    logger.info(f"【Disk】以上 @ M{r}")
-
-
 # --- 主逻辑 ---
 def build_one(hosts, data, target_year, target_month, today):
     wl_names = [h[0] for h in hosts]
@@ -738,8 +719,6 @@ def build_one(hosts, data, target_year, target_month, today):
     populate_summary(wb, current_alerts, cmd_proj, ecs_info, hosts, target_year, target_month, today)
     for mt in ['cpu', 'memory', 'disk']:
         populate_resource_sheet(wb, mt, hosts, data['data_dir'], target_year, target_month)
-    add_above_marker(wb)
-
     out_dir = os.path.join(data['output_dir'], PROJECT_KEY)
     os.makedirs(out_dir, exist_ok=True)
     ym = f"{target_year}{target_month:02d}"
