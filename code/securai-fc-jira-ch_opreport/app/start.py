@@ -31,13 +31,16 @@ def task_logic():
 
 
     scripts_to_run = [
-        os.path.join(current_dir, "jira_get_op_resale_business_details.py"),
-        os.path.join(current_dir, "jira_get_op_account.py"),
-        os.path.join(current_dir, "aliyun_get_op_ecs.py"),
-        os.path.join(current_dir, "aliyun_get_ecs_cpu_metrics.py"),
-        os.path.join(current_dir, "aliyun_get_ecs_memory_metrics.py"),
-        os.path.join(current_dir, "aliyun_get_ecs_disk_metrics.py"),
-        os.path.join(current_dir, "aliyun_get_op_cmd.py"),
+        #os.path.join(current_dir, "jira_get_op_resale_business_details.py"),
+        #os.path.join(current_dir, "jira_get_op_account.py"),
+        #os.path.join(current_dir, "aliyun_get_op_ecs.py"),
+        #os.path.join(current_dir, "aliyun_get_ecs_cpu_metrics.py"),
+        #os.path.join(current_dir, "aliyun_get_ecs_memory_metrics.py"),
+        #os.path.join(current_dir, "aliyun_get_ecs_disk_metrics.py"),
+        #os.path.join(current_dir, "aliyun_get_op_cmd.py"),
+        os.path.join(current_dir, "aliyun_get_op_rds.py"),
+        os.path.join(current_dir, "aliyun_get_rds_metrics.py"),
+        os.path.join(current_dir, "aliyun_get_rds_cmd.py"),
         os.path.join(current_dir, "jira_get_alert.py"),
         os.path.join(current_dir, "make_monthly_opreport.py"),
         os.path.join(current_dir, "jira_create_opreport_issue.py")

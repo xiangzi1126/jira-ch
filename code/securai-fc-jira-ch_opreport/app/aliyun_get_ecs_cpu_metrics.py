@@ -8,6 +8,7 @@ import os
 import csv
 import json
 import logging
+import re  # 用于清洗 RoleSessionName
 from datetime import datetime, timedelta
 from typing import List, Dict
 
@@ -56,11 +57,16 @@ def get_sts_credentials(config, role_section: str):
     ak_secret = config.get('aliyun', 'access_key_secret')
     role_arn = config.get(role_section, 'role_arn')
     role_session_name = config.get(role_section, 'role_session_name')
+    # 清洗 RoleSessionName 以符合阿里云规范(仅字母、数字、.-_)，原始名仍用于后续展示与匹配
+    api_safe_name = re.sub(r'[^a-zA-Z0-9.\-_]', '_', role_session_name)
+    if len(api_safe_name) < 2:
+        api_safe_name = f"Session_{api_safe_name}"
+    api_safe_name = api_safe_name[:64]
 
     sts_cfg = open_api_models.Config(access_key_id=ak_id, access_key_secret=ak_secret)
     sts_cfg.endpoint = 'sts.aliyuncs.com'
     resp = StsClient(sts_cfg).assume_role(AssumeRoleRequest(
-        role_arn=role_arn, role_session_name=role_session_name, duration_seconds=3600
+        role_arn=role_arn, role_session_name=api_safe_name, duration_seconds=3600
     ))
     return resp.body.credentials, role_session_name
 

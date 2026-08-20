@@ -196,30 +196,46 @@ class AliyunWafRenewalPriceQuery:
                 if not edition:
                     raise ValueError("WAF 3.0 API 返回的数据中不包含 Edition (PackageCode) 信息。")
 
-                # 💡 【核心修复】：将 API 返回的 Edition 映射为 BSS 字典的 version 编码
-                # version_3 = 高级版, version_4 = 企业版, version_5 = 旗舰版
+                # 💡 【核心修复】：WAF 3.0 的 BSS PackageCode 取值为首字母大写规范名
+                #   (经 DescribePricingModule 核实：Basic/Pro/Enterprise/Ultimate)。
+                #   早期使用 version_3/version_4/version_5 是 WAF 2.0 的编码，对 3.0 无效，
+                #   会导致 BSS 报 PRICE.PRICING_PLAN_RESULT_NOT_FOUND。
                 edition_lower = edition.lower()
-                edition_version_map = {
-                    'pro': 'version_3',
-                    'enterprise': 'version_4',
-                    'ultimate': 'version_5',
+                edition_pkg_map = {
+                    'basic': 'Basic',
+                    'pro': 'Pro',
+                    'enterprise': 'Enterprise',
+                    'ultimate': 'Ultimate',
                 }
-                if edition_lower in edition_version_map:
-                    specs['PackageCode'] = edition_version_map[edition_lower]
-                elif edition_lower.startswith('version_'):
-                    specs['PackageCode'] = edition_lower
+                if edition_lower in edition_pkg_map:
+                    specs['PackageCode'] = edition_pkg_map[edition_lower]
                 else:
                     raise ValueError(f"WAF 3.0 未知的 Edition 值: [{edition}]，无法映射为 BSS PackageCode。")
 
-                # 💡 【WAF 3.0 深度字典翻译】按照客服确认的 ModuleList 格式组装
+                # 💡 【WAF 3.0 增值模块翻译】(经 DescribePricingModule 核实合法模块码)
+                #   合法布尔模块: botWeb / botApp / apisec / WafGslb ，取值 True/False(首字母大写)
+                #   合法数量模块: LogStorage(3-300) / ExtDomainPackage(0-50) 等
+                #   注意：
+                #     1) DescribeInstance 的 Details 不返回 LogStorage 容量，日志存储需经
+                #        waf_instance_modules.csv 手动装配，探针不擅自塞值；
+                #     2) 未开通的布尔模块必须整条省略(不能传 False)，否则 BSS 报 InvalidConfigCode；
+                #     3) 仅记录已开通项，装配阶段据此加入 ModuleList。
                 details = body3.get('Details', {})
+
+                def _is_on(v):
+                    return str(v).lower() == 'true' if v is not None else False
+
                 if details:
-                    specs['ExtDomainPackage'] = str(details.get('ExtDomainPackage', 0))
-                    specs['WafLog'] = 'true' if details.get('LogService') else 'false'
-                    specs['AntiBot'] = 'true' if details.get('BotWeb') else 'false'
-                    specs['AppSdk'] = 'true' if details.get('BotApp') else 'false'
-                    specs['Apisec'] = 'true' if details.get('ApiSec') else 'false'
-                    specs['WafGslb'] = 'true' if details.get('Gslb') else 'false'
+                    if _is_on(details.get('BotWeb')):
+                        specs['botWeb'] = 'True'
+                    if _is_on(details.get('BotApp')):
+                        specs['botApp'] = 'True'
+                    if _is_on(details.get('ApiSec')):
+                        specs['apisec'] = 'True'
+                    if _is_on(details.get('Gslb')):
+                        specs['WafGslb'] = 'True'
+                    # 标记日志服务是否开通，供装配阶段提示(不直接计价)
+                    specs['_LogServiceOn'] = _is_on(details.get('LogService'))
 
                 logger.info(f"   [WAF Probe] WAF 3.0 翻译完毕 -> BSS计费指纹: {specs}")
                 return specs
@@ -300,11 +316,32 @@ class AliyunWafRenewalPriceQuery:
                     module_list_params.append({"Config": f"{mod_code}:{mod_val}", "ModuleCode": mod_code})
                     spec_desc += f" | {mod_code}: {mod_val}"
             elif specs.get('IsWaf3'):
-                # WAF 3.0 可通过 API 探针获取增值服务
-                for bss_code in ['ExtDomainPackage', 'WafLog', 'AntiBot', 'AppSdk', 'Apisec', 'WafGslb']:
-                    if bss_code in specs:
-                        module_list_params.append({"Config": f"{bss_code}:{specs[bss_code]}", "ModuleCode": bss_code})
-                        spec_desc += f" | {bss_code}: {specs[bss_code]}"
+                # WAF 3.0 增值模块装配(经 DescribePricingModule 核实合法码)
+                #   布尔模块: botWeb / botApp / apisec / WafGslb ，取值 True/False
+                #   ⚠️ 未开通的布尔模块必须整条省略，不能传 False，否则 BSS 报 InvalidConfigCode。
+                for bss_code in ['botWeb', 'botApp', 'apisec', 'WafGslb', 'ExtDomainPackage']:
+                    if bss_code not in specs:
+                        continue
+                    val = specs[bss_code]
+                    if bss_code == 'ExtDomainPackage':
+                        # 数量型模块，>0 才装配
+                        try:
+                            if int(val) <= 0:
+                                continue
+                        except (ValueError, TypeError):
+                            continue
+                    else:
+                        # 布尔型增值模块，仅 True 才装配
+                        if str(val) != 'True':
+                            continue
+                    module_list_params.append({"Config": f"{bss_code}:{val}", "ModuleCode": bss_code})
+                    spec_desc += f" | {bss_code}: {val}"
+                # 日志服务已开通但 API 不返回 LogStorage 容量 → 提示需手动配置，避免静默少计价
+                if specs.get('_LogServiceOn') and 'LogStorage' not in manual_modules:
+                    logger.warning(
+                        f"   [提示] 实例 {instance_id} 已开通日志服务，但 DescribeInstance 不返回 LogStorage 容量，"
+                        f"本次询价未含日志存储费用。如需精确计价，请在 waf_instance_modules.csv 补充该实例的 LogStorage。")
+                    spec_desc += " | [未含LogStorage-需手动配置]"
 
             module_list_objects = [
                 bss_open_api_20171214_models.GetSubscriptionPriceRequestModuleList(

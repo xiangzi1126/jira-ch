@@ -543,9 +543,10 @@ def _write_disk_multiline_data(ws, cur_row, data_col, pivot):
 
 
 def _add_scatter_chart_multi(ws, title, cur_row, data_col, pivot, target_year, target_month):
-    """一张多线 ScatterChart: 每盘一条线, 系统盘蓝/数据盘暖色, 共享 X, 开图例, Y 轴浅灰网格."""
+    """多线 ScatterChart (Disk 每盘一线): 系统盘蓝/数据盘暖色, 共享X, Y轴浅灰网格.
+    单盘(1 series): Excel 单系列散点图图例不显系列名而回退显首个 X 值(日期) -> 关图例、盘符附标题。
+    多盘: 右图例显示各盘符(多系列图例正常)。"""
     chart = ScatterChart()
-    chart.title = title
     chart.style = 10
     vals = pd.to_numeric(pd.Series(pivot.to_numpy().ravel()), errors='coerce').dropna()
     avg_max = float(vals.max()) if not vals.empty else 0.0
@@ -562,11 +563,21 @@ def _add_scatter_chart_multi(ws, title, cur_row, data_col, pivot, target_year, t
     chart.y_axis.delete = False
     chart.y_axis.majorGridlines = ChartLines(spPr=GraphicalProperties(ln=LineProperties(solidFill=GRIDLINE_GRAY)))
     _chart_x_axis(chart, target_year, target_month)
-    chart.legend = Legend()
-    chart.legend.position = 'r'                       # 右侧图例; 盘符长可改 'b'
-    chart.layout = Layout(manualLayout=ManualLayout(
-        layoutTarget='inner', xMode='edge', yMode='edge', wMode='edge', hMode='edge',
-        x=0.08, y=0.10, w=0.72, h=0.85))              # 留右 0.2 给图例
+    n_disks = len(pivot.columns)
+    if n_disks == 1:
+        # 单盘: Excel 单系列散点图图例回退显首个 X 值(日期)而非系列名 -> 关图例, 盘符附标题
+        chart.title = f"{title} [{pivot.columns[0]}]"
+        chart.legend = None
+        chart.layout = Layout(manualLayout=ManualLayout(
+            layoutTarget='inner', xMode='edge', yMode='edge', wMode='edge', hMode='edge',
+            x=0.1, y=0.10, w=0.90, h=0.85))           # 无图例, 绘图区占满全宽
+    else:
+        chart.title = title
+        chart.legend = Legend()
+        chart.legend.position = 'r'                   # 右侧图例; 盘符长可改 'b'
+        chart.layout = Layout(manualLayout=ManualLayout(
+            layoutTarget='inner', xMode='edge', yMode='edge', wMode='edge', hMode='edge',
+            x=0.08, y=0.10, w=0.85, h=0.85))
     n_pts = len(pivot)
     xvalues = Reference(ws, min_col=data_col, min_row=cur_row + 1, max_row=cur_row + n_pts)
     data_color_i = 0
