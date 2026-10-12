@@ -53,31 +53,49 @@ def init_logger():
 logger = init_logger()
 
 
-# 上传附件函数（完全复用原有逻辑，支持单文件上传，批量循环调用即可）
-def upload_jira_attachment(jira_domain, issue_key, file_path, api_user, api_token):
-    """调用Jira API上传附件到指定issue"""
-    try:
-        attachment_url = f"https://{jira_domain}/rest/api/3/issue/{issue_key}/attachments"
-        headers = {"X-Atlassian-Token": "no-check"}
+# 上传附件函数（支持单文件上传，批量循环调用即可；内置瞬时5xx自动重试）
+def upload_jira_attachment(jira_domain, issue_key, file_path, api_user, api_token, max_retries=3):
+    """调用Jira API上传附件到指定issue，5xx瞬时错误自动重试"""
+    attachment_url = f"https://{jira_domain}/rest/api/3/issue/{issue_key}/attachments"
+    headers = {"X-Atlassian-Token": "no-check"}
 
-        if not os.path.exists(file_path):
-            logger.error(f"附件文件不存在：{file_path}")
-            return False
-
-        with open(file_path, 'rb') as file:
-            files = {'file': (os.path.basename(file_path), file)}
-            response = requests.post(
-                attachment_url,
-                headers=headers,
-                files=files,
-                auth=HTTPBasicAuth(api_user, api_token)
-            )
-            response.raise_for_status()
-            logger.info(f"附件上传成功：{os.path.basename(file_path)} -> {issue_key}")
-            return True
-    except Exception as e:
-        logger.error(f"附件上传失败（{issue_key}）：{str(e)}", exc_info=True)
+    if not os.path.exists(file_path):
+        logger.error(f"附件文件不存在：{file_path}")
         return False
+
+    for attempt in range(1, max_retries + 1):
+        try:
+            with open(file_path, 'rb') as file:
+                files = {'file': (os.path.basename(file_path), file)}
+                response = requests.post(
+                    attachment_url,
+                    headers=headers,
+                    files=files,
+                    auth=HTTPBasicAuth(api_user, api_token),
+                    timeout=120
+                )
+                response.raise_for_status()
+                logger.info(f"附件上传成功：{os.path.basename(file_path)} -> {issue_key}")
+                return True
+        except requests.exceptions.HTTPError as e:
+            status_code = response.status_code if 'response' in locals() else '未知'
+            resp_body = response.text[:300] if 'response' in locals() else '无'
+            logger.error(f"附件上传失败（{issue_key}）第{attempt}/{max_retries}次尝试："
+                         f"HTTP {status_code}，响应体：{resp_body}")
+            # 4xx为客户端/权限问题，重试无意义，直接失败
+            if isinstance(status_code, int) and 400 <= status_code < 500:
+                return False
+            if attempt < max_retries:
+                import time
+                time.sleep(10 * attempt)  # 10s/20s 退避
+        except Exception as e:
+            logger.error(f"附件上传异常（{issue_key}）第{attempt}/{max_retries}次尝试：{str(e)}")
+            if attempt < max_retries:
+                import time
+                time.sleep(10 * attempt)
+
+    logger.error(f"附件上传最终失败（{issue_key}）：已重试{max_retries}次")
+    return False
 
 
 def create_monthly_opreport_issue():

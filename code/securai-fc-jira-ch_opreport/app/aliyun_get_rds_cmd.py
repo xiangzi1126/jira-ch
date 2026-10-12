@@ -158,15 +158,30 @@ def query_metric_all_pages(cms_client: CmsClient, instance_id: str, metric_name:
 
 
 def calculate_percentage_stats(dps: List[Dict]) -> tuple:
-    """计算 CPU/Memory/Disk 等百分比指标的全月极值和平均值"""
+    """计算 CPU/Memory/Disk 等百分比指标的全月极值和平均值。
+
+    最大/最小值严格取各数据点的 Maximum/Minimum，不用 Average 兜底
+    （Average 兜底会低估极值）。CpuUsage/MemoryUsage/DiskUsage 均为
+    RDS 云监控百分比指标，与图表同源同口径。
+    """
     if not dps:
         return 'N/A', 'N/A', 'N/A'
 
-    mx = max(dp.get('Maximum', dp.get('Average', 0)) for dp in dps)
-    mn = min(dp.get('Minimum', dp.get('Average', 0)) for dp in dps)
-    avg = sum(dp.get('Average', 0) for dp in dps) / len(dps)
+    # 负值为 CMS agent 浮点噪声(非真实百分比), 统计时忽略, 不钳0不参与极值/均值
+    # (与 jira-int aliyun_get_ecs_cmd.stats_from_rows 同口径)
+    max_vals = [dp['Maximum'] for dp in dps
+                if dp.get('Maximum') is not None and dp['Maximum'] >= 0]
+    min_vals = [dp['Minimum'] for dp in dps
+                if dp.get('Minimum') is not None and dp['Minimum'] >= 0]
+    avg_vals = [dp['Average'] for dp in dps
+                if dp.get('Average') is not None and dp['Average'] >= 0]
+    avg = sum(avg_vals) / len(avg_vals) if avg_vals else 0.0
 
-    return f"{mn:.2f}", f"{mx:.2f}", f"{avg:.2f}"
+    if not max_vals or not min_vals:
+        logger.warning("RDS 指标数据点缺少 Maximum/Minimum 字段，极值记为 N/A（不做 Average 兜底）")
+        return 'N/A', 'N/A', f"{avg:.2f}"
+
+    return f"{min(min_vals):.2f}", f"{max(max_vals):.2f}", f"{avg:.2f}"
 
 
 def main():

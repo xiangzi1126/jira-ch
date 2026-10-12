@@ -18,6 +18,8 @@ import glob
 import math
 import calendar
 import logging
+import zipfile
+import shutil
 import pandas as pd
 from openpyxl import load_workbook
 from openpyxl.chart import BarChart, ScatterChart, Series, Reference
@@ -39,6 +41,12 @@ from dateutil.relativedelta import relativedelta
 DATA_FONT = {
     'CN': Font(name='Microsoft YaHei', size=10),   # 中文告警插入行用微软雅黑
     'JP': Font(name='MS PGothic', size=10),
+}
+
+# 2-1 告警件数行 (字号 12)
+ALERT_COUNT_FONT = {
+    'CN': Font(name='Microsoft YaHei', size=12),
+    'JP': Font(name='MS PGothic', size=12),
 }
 
 # 资源表数据格式 (用户要求): 所有边框 + 居中 + Microsoft YaHei UI 10
@@ -403,7 +411,9 @@ def populate_summary(wb, lang, project_key, current_alerts, cmd_proj, ecs_info, 
     chart_ov = offset  # alert_count/expl 只受 overview 插入影响
 
     # 2-1 告警件数
-    _set_cell(ws, L['alert_count_row'] + offset, 1, L['alert_count_fmt'].format(n=alert_count), lang)
+    ac_row = L['alert_count_row'] + offset
+    _set_cell(ws, ac_row, 1, L['alert_count_fmt'].format(n=alert_count), lang)
+    ws.cell(row=ac_row, column=1).font = ALERT_COUNT_FONT[lang]
 
     # ■告警内容 / 検知内容 (在 expl 下方, 插入不移动 alert_count/expl)
     det_row = L['detection_row'] + offset
@@ -459,9 +469,21 @@ def _create_alert_chart(wb, ws, lang, alert_count_row_1idx, expl_row_1idx):
     chart.add_data(Reference(trend_ws, min_col=3, min_row=2, max_col=4, max_row=max_data_row),
                    titles_from_data=True)
     chart.set_categories(Reference(trend_ws, min_col=2, min_row=3, max_row=max_data_row))
+    # 去柱状默认白边: 显式填充(Excel 2007 accent1/accent2) + 无边框
+    for _si, _s in enumerate(chart.series):
+        _s.graphicalProperties = GraphicalProperties(
+            solidFill=('4F81BD', 'C0504D')[_si % 2],
+            ln=LineProperties(noFill=True))
     chart.shape = 4
+    # 纵轴最大值: 单列(单月)告警最大数 <10 -> 10, >10 -> 实际最大数
+    y_max = 10
+    for r in range(3, max_data_row + 1):
+        for c in (3, 4):
+            v = trend_ws.cell(r, c).value
+            if isinstance(v, (int, float)) and v > y_max:
+                y_max = int(v) if float(v).is_integer() else v
     chart.y_axis.scaling.min = 0
-    chart.y_axis.scaling.max = 10
+    chart.y_axis.scaling.max = y_max
     chart.y_axis.tickLblPos = 'nextTo'
     chart.y_axis.delete = False
     chart.x_axis.tickLblPos = 'low'
@@ -514,7 +536,7 @@ def _chart_x_axis(chart, target_year, target_month):
     """ScatterChart X 轴: 数值轴(日期序列号), 首尾固定 5 等分, 关竖向网格, 无标题."""
     last_day = calendar.monthrange(target_year, target_month)[1]
     x_min = to_excel(datetime(target_year, target_month, 1))
-    x_max = to_excel(datetime(target_year, target_month, last_day))
+    x_max = to_excel(datetime(target_year, target_month, last_day, 23, 59, 59))
     N_SEG = 5
     x_unit = (x_max - x_min) / N_SEG * (1 + 1e-9)
     chart.x_axis.number_format = 'm月d日'
@@ -771,9 +793,39 @@ def build_one(names_row, hosts_df, data, target_year, target_month, today, lang)
     out_name = f"【{company}】{report_name}({ym}).xlsx"
     out_path = os.path.join(out_dir, out_name)
     wb.save(out_path)
+    # 修复页脚: 补回 xml:space="preserve", 防止 "&P-1" 被 Excel 误解析为 页码+1 (1->21)
+    _restore_footer_space_preserve(out_path)
     wb.close()
     logger.info(f"生成成功: {out_path}")
     return out_path
+
+
+def _restore_footer_space_preserve(xlsx_path):
+    """保存后给 headerFooter 元素补回 xml:space="preserve"（openpyxl 保存时会丢弃该属性）。
+    背景: 模板页脚为 "&P-1  "（&P-number = 官方代码, 打印 页码-1, 末尾带空格）。
+    openpyxl 重写后 xml:space 丢失 -> Excel 读入时 trim 末尾空格 -> "&P-1" 结尾无后续字符,
+    Excel 对 &P- 的解析退化: 不再按 (页码-1) 计算, 而是渲染 "页码"+"1" (1->21, 2->31, ...)。
+    补回 xml:space="preserve" 即可保留末尾空格, 页码恢复正确。"""
+    tmp_path = xlsx_path + '.tmp2'
+    pat = re.compile(
+        r'<(oddHeader|oddFooter|evenHeader|evenFooter|firstHeader|firstFooter)>'
+    )
+
+    with zipfile.ZipFile(xlsx_path, 'r') as zin:
+        with zipfile.ZipFile(tmp_path, 'w', zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                data = zin.read(item.filename)
+                if re.match(r'xl/worksheets/sheet\d+\.xml', item.filename):
+                    text = data.decode('utf-8')
+                    text = pat.sub(
+                        lambda g: f'<{g.group(1)} xml:space="preserve">', text
+                    )
+                    data = text.encode('utf-8')
+                zout.writestr(item, data)
+
+    os.remove(xlsx_path)
+    shutil.move(tmp_path, xlsx_path)
+    logger.info("headerFooter xml:space=\"preserve\" 补回完成")
 
 
 def main():

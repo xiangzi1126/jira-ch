@@ -157,6 +157,7 @@ def batch_update_jira_status():
         # 3. 批量修改Jira工作项状态为“等待分配”
         success_count = 0
         fail_count = 0
+        skipped_count = 0  # 已处于目标状态或无可达转换而跳过的数量
         fail_details = []
 
         for issue in target_issues:
@@ -170,9 +171,31 @@ def batch_update_jira_status():
                 resp.raise_for_status()
                 transition_data = resp.json()
 
-                # ===================== 硬编码：直接使用 transition id = 4 =====================
-                target_transition_id = "4"
-                logger.info(f"Issue {issue_key} 使用硬编码转换ID：{target_transition_id}")
+                # ===================== 动态匹配：查找目标状态为「等待分配」的转换 =====================
+                target_status = '等待分配'
+                transitions = transition_data.get('transitions', [])
+                matched = next((t for t in transitions if t.get('to', {}).get('name') == target_status), None)
+
+                if matched:
+                    target_transition_id = matched['id']
+                    logger.info(f"Issue {issue_key} 动态匹配转换ID：{target_transition_id}（{matched['name']} → {target_status}）")
+                else:
+                    # 无可达转换：检查是否已处于目标状态，或当前状态根本无法流转到目标状态
+                    status_resp = requests.get(
+                        f"{jira_url}/rest/api/3/issue/{issue_key}?fields=status",
+                        headers=headers, auth=auth
+                    )
+                    current_status = status_resp.json().get('fields', {}).get('status', {}).get('name', '未知')
+                    if current_status == target_status:
+                        logger.info(f"Issue {issue_key} 已处于「{target_status}」状态，跳过")
+                    else:
+                        available = [f"{t['id']}:{t['name']}" for t in transitions]
+                        logger.warning(
+                            f"Issue {issue_key} 当前状态[{current_status}]无可达「{target_status}」的转换，"
+                            f"可用转换：{available}，跳过"
+                        )
+                    skipped_count += 1
+                    continue
 
                 # 3.3 执行状态转换
                 payload = {
@@ -216,6 +239,7 @@ def batch_update_jira_status():
         logger.info(f"Jira状态修改结果汇总：")
         logger.info(f"筛选出待处理Issue数：{len(target_issues)}")
         logger.info(f"成功修改状态数：{success_count}")
+        logger.info(f"跳过数（已处于目标状态/无可达转换）：{skipped_count}")
         logger.info(f"修改失败数：{fail_count}")
 
         if fail_details:

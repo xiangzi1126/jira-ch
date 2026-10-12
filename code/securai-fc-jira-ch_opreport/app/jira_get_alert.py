@@ -226,6 +226,11 @@ def get_jira_alert_data():
                 detect_time = get_cf_value("customfield_10524")  # 告警检测日时
                 remark = get_paragraph_text("customfield_10534")  # 备注
 
+                # 备注包含"不记录月报"的告警不写入月报数据
+                if "不记录月报" in remark:
+                    logger.info(f"跳过 {issue_key}（备注包含'不记录月报'）")
+                    continue
+
                 # 写入行
                 writer.writerow([issue_key, project_key, target, summary_desc, reason, detect_time, remark])
                 count += 1

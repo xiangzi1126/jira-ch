@@ -47,11 +47,39 @@ def check_confirm_balance_csv_has_data():
     return False
 
 
+def remove_current_month_renewal_price(current_dir=None):
+    """删除本月的续费询价文件（重新生成最新数据用于对比）
+
+    注意：这是每次运行的第一步，【创建流程】与【更新状态流程】两条分支都会执行，
+    不能只在其中一条分支里删除。
+    """
+    from datetime import datetime as _dt
+    if current_dir is None:
+        current_dir = os.path.dirname(os.path.abspath(__file__))
+
+    target_month = f"{_dt.now().year}-{_dt.now().month:02d}"
+    data_dir = os.path.normpath(os.path.join(current_dir, '../../jira/data'))
+    renewal_csv = os.path.join(data_dir, f'aliyun_renewal_price_{target_month}.csv')
+
+    print(f"🔍 检查本月续费询价文件: {renewal_csv}")
+    try:
+        if os.path.exists(renewal_csv):
+            os.remove(renewal_csv)
+            print(f"🗑️ 已删除旧续费询价文件: {renewal_csv}")
+        else:
+            print(f"ℹ️ 文件不存在，无需删除: {renewal_csv}")
+    except Exception as e:
+        print(f"⚠️ 删除文件失败: {renewal_csv}, 错误: {str(e)}")
+
+
 def task_logic():
 
     current_dir = os.path.dirname(os.path.abspath(__file__))
 
-    # 先执行确认余额工单查询
+    # 第一步：无论走哪条流程分支，都先删除本月旧的续费询价文件
+    remove_current_month_renewal_price(current_dir)
+
+    # 再执行确认余额工单查询
     get_confirm_balance_script = os.path.join(current_dir, "jira_get_confirm_balance_issue.py")
     if not os.path.exists(get_confirm_balance_script):
         return {"code": 500, "msg": f"找不到脚本: {get_confirm_balance_script}"}
@@ -64,20 +92,6 @@ def task_logic():
     if has_data:
         # 本月已有确认余额工单 → 走更新状态流程
         print("📋 检测到本月已存在确认余额工单，执行更新状态流程...")
-        # 删除本月续费询价文件（重新生成最新数据用于对比）
-        from datetime import datetime as _dt
-        _target_month = f"{_dt.now().year}-{_dt.now().month:02d}"
-        _data_dir = os.path.normpath(os.path.join(current_dir, '../../jira/data'))
-        _renewal_csv = os.path.join(_data_dir, f'aliyun_renewal_price_{_target_month}.csv')
-        print(f"🔍 检查续费询价文件: {_renewal_csv}")
-        try:
-            if os.path.exists(_renewal_csv):
-                os.remove(_renewal_csv)
-                print(f"🗑️ 已删除旧续费询价文件: {_renewal_csv}")
-            else:
-                print(f"ℹ️ 文件不存在，无需删除: {_renewal_csv}")
-        except Exception as e:
-            print(f"⚠️ 删除文件失败: {_renewal_csv}, 错误: {str(e)}")
         scripts_to_run = [
             os.path.join(current_dir, "jira_get_resale_business_details.py"),
             os.path.join(current_dir, "jira_get_account.py"),
