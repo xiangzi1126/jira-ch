@@ -162,6 +162,13 @@ class JiraRenewalDataLoader:
         renewal_df = pd.read_csv(renewal_file)
         self.logger.info(f"续费账单原始记录数：{len(renewal_df)}（全部保留，不筛选）")
 
+        # 按资源id去重：账单中同一资源可能出现多行（如双账号重复行），
+        # 不去重会导致同一轮创建阶段重复建子任务
+        before_cnt = len(renewal_df)
+        renewal_df = renewal_df.drop_duplicates(subset=['资源id'], keep='first').reset_index(drop=True)
+        if len(renewal_df) != before_cnt:
+            self.logger.info(f"续费账单按资源id去重：{before_cnt} 行 -> {len(renewal_df)} 行")
+
         # 移除到期时间提取和筛选逻辑
         if renewal_df.empty:
             self.logger.info(f"续费账单无记录，程序结束")
@@ -182,6 +189,14 @@ class JiraRenewalDataLoader:
             general_file,
             usecols=['资源id', '资源名称', '资源类型', '资源所在地域', '标签']
         ).drop_duplicates(subset=['资源id'])
+
+        # 防御：丢弃通用账单中的「地域」列（若存在），
+        # 确保 customfield_10488 的地域只来自 aliyun_renewal_bill_{上月}.csv，
+        # 避免合并时列名撞车生成 地域_x/地域_y 导致 row['地域'] KeyError
+        if '地域' in gen_df.columns:
+            gen_df = gen_df.drop(columns=['地域'])
+            self.logger.info("通用账单含「地域」列，已丢弃（地域统一取自续费账单）")
+
         self.logger.info(f"通用账单加载成功，去重后记录数：{len(gen_df)}")
         return gen_df
 
@@ -285,6 +300,7 @@ class JiraRenewalDataLoader:
                 final_df[col] = ""
         final_df['标签'] = final_df['标签'].fillna("").astype(str).str.strip()
         final_df['资源名称'] = final_df['资源名称'].fillna("").astype(str).str.strip()
+        # 地域：原样使用 aliyun_renewal_bill_{上月}.csv 的「地域」列，不做任何转换
         final_df = final_df.reset_index(drop=True)
 
         self.logger.info(f"数据处理完成，最终有效记录数：{len(final_df)}（全部保留）")
@@ -304,6 +320,21 @@ class JiraOperator:
             "Content-Type": "application/json"
         }
         self.logger.info("Jira操作客户端初始化完成")
+
+    def get_parent_platform(self, parent_key):
+        """读取父任务的 账号所属平台(customfield_10493)，返回 {"id": xx} 或 None"""
+        try:
+            url = f"https://{self.domain}/rest/api/3/issue/{parent_key}"
+            response = requests.get(url, params={"fields": "customfield_10493"},
+                                    headers={"Accept": "application/json"}, auth=self.auth, timeout=30)
+            if response.status_code == 200:
+                v = response.json().get("fields", {}).get("customfield_10493")
+                if v and v.get("id"):
+                    return {"id": v["id"]}
+            self.logger.warning(f"读取父任务{parent_key}平台字段失败：状态码={response.status_code}")
+        except Exception as e:
+            self.logger.warning(f"读取父任务{parent_key}平台字段异常：{e}")
+        return None
 
     def create_issue(self, payload):
         """创建Jira Issue（支持父任务和子任务）"""
@@ -438,6 +469,10 @@ class JiraRenewalMain:
                 self.logger.info(f"✅ 父任务创建成功：{parent_key}")
 
             # D. 为每个资源创建子任务（先判断是否已存在）
+            # 平台字段来源：父任务的 账号所属平台（子任务带平台标后，查询/清理按平台过滤）
+            parent_platform = self.jira_operator.get_parent_platform(parent_key)
+            if not parent_platform:
+                self.logger.warning(f"账号{account}父任务{parent_key}无平台字段，子任务将不带平台创建")
             self.logger.info(f"开始处理子任务（共{len(group)}个资源）")
             for _, row in group.iterrows():
                 res_id = clean_json_value(row['资源id'])
@@ -474,7 +509,7 @@ class JiraRenewalMain:
                         "customfield_10918": clean_json_value(row['产品代码']),
                         # 核心修改3：customfield_10485改为customfield_10920，值为产品类型
                         "customfield_10920": clean_json_value(row['产品类型']),
-                        # 核心修改4：customfield_10488的值改为地域（原资源所在地域）
+                        # 核心修改4：customfield_10488 的值取 aliyun_renewal_bill_{上月}.csv 的「地域」列（原样，不转换）
                         "customfield_10488": clean_json_value(row['地域']),
                         # 新增：customfield_11170（续费方式：自动续费/手动续费/不续费）
                         "customfield_11170": clean_json_value(row['续费方式'])
@@ -484,9 +519,15 @@ class JiraRenewalMain:
                 if renewal_duration is not None:
                     sub_payload["fields"]["customfield_10813"] = renewal_duration
 
+                # 平台字段：继承父任务，供JQL按平台过滤
+                if parent_platform:
+                    sub_payload["fields"]["customfield_10493"] = parent_platform
                 sub_key = self.jira_operator.create_issue(sub_payload)
                 if sub_key:
                     self.logger.info(f"   └── ✅ 子任务创建成功：{sub_key}")
+                    # 创建成功后立刻把资源ID加入去重集合，
+                    # 防止同一轮内账单重复行导致重复建单
+                    existing_sub_ids.add(res_id)
                 else:
                     self.logger.error(f"   └── ❌ 子任务创建失败：{sub_summary}")
 

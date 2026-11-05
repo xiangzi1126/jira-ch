@@ -3,6 +3,7 @@ from requests.auth import HTTPBasicAuth
 import configparser
 import os
 import csv
+import sys
 import logging
 from datetime import datetime
 
@@ -37,52 +38,12 @@ def get_jira_subtasks():
 
     # 1. 定义文件路径
     current_dir = os.path.dirname(os.path.abspath(__file__))
-    # 父任务Key来源文件（上一步生成的续费工单CSV）
-    parent_csv_path = os.path.normpath(os.path.join(current_dir, '../../jira/data/jira_get_renewal_issues.csv'))
     # 子任务输出CSV文件路径
     output_csv_path = os.path.normpath(os.path.join(current_dir, '../../jira/data/jira_get_renewal_sbu_issues.csv'))
     # 配置文件路径
     config_path = os.path.normpath(os.path.join(current_dir, '../../jira/config/jira_config.ini'))
 
-    # 2. 校验父任务CSV文件是否存在
-    if not os.path.exists(parent_csv_path):
-        err_msg = f"父任务Key来源文件不存在 - {parent_csv_path}"
-        logger.error(err_msg)
-        print(err_msg)
-        return
-
-    # 3. 读取父任务Issue Key列表（去重、去空）
-    parent_keys = []
-    try:
-        with open(parent_csv_path, 'r', encoding='utf-8', newline='') as f:
-            reader = csv.DictReader(f)
-            # 校验是否有Issue Key列
-            if 'Issue Key' not in reader.fieldnames:
-                err_msg = f"父任务CSV文件中不存在'Issue Key'列 - {parent_csv_path}"
-                logger.error(err_msg)
-                print(err_msg)
-                return
-
-            for row in reader:
-                parent_key = row['Issue Key'].strip()
-                if parent_key and parent_key not in parent_keys:
-                    parent_keys.append(parent_key)
-
-        if not parent_keys:
-            err_msg = f"父任务CSV文件中未找到有效的Issue Key - {parent_csv_path}"
-            logger.error(err_msg)
-            print(err_msg)
-            return
-
-        logger.info(f"读取到父任务Issue Key列表：{parent_keys}（共{len(parent_keys)}个）")
-
-    except Exception as e:
-        err_msg = f"读取父任务CSV文件失败：{str(e)}"
-        logger.error(err_msg, exc_info=True)
-        print(err_msg)
-        return
-
-    # 4. 读取Jira配置文件
+    # 2. 读取Jira配置文件
     if not os.path.exists(config_path):
         err_msg = f"配置文件不存在 - {config_path}"
         logger.error(err_msg)
@@ -99,7 +60,7 @@ def get_jira_subtasks():
         print(err_msg)
         return
 
-    # 5. 初始化Jira API认证信息
+    # 3. 初始化Jira API认证信息
     try:
         jira_domain = config.get('jira', 'domain')
         user_name = config.get('jira', 'user_name')
@@ -111,73 +72,85 @@ def get_jira_subtasks():
         print(err_msg)
         return
 
-    # 6. 批量查询每个父任务的子任务
+    # 4. 全量查询所有续费明细子任务（全局JQL + 分页，不再逐父任务查询）
+    # 旧实现按 parent = X 逐父任务查询，存在三个隐患：
+    #   a) 单个父任务查询失败时静默跳过 → 该父任务下旧子任务从去重集合中消失 → 当轮重复建单
+    #   b) 单父任务 maxResults=100 且不翻页 → 子任务超限被静默截断
+    #   c) 依赖父任务CSV列表的完整性 → 父单漏查则其子任务整体不可见
+    # 现改为全局 JQL 一次拉全量，以 Jira 实况作为去重依据。
     api_url = f"https://{jira_domain}/rest/api/3/search/jql"
+    fields = "key,parent,customfield_10813,customfield_10487,customfield_10500"
     all_subtasks = []  # 存储所有子任务数据
-    total_subtasks = 0
+    page_token = None
 
-    for parent_key in parent_keys:
+    while True:
+        params = {
+            "jql": 'type = "续费明细" AND "账号所属平台[dropdown]" = "阿里中国"',
+            "fields": fields,
+            "maxResults": 200,
+        }
+        if page_token:
+            params["nextPageToken"] = page_token
+
         try:
-            # 构造子任务查询JQL
-            jql = f"parent = {parent_key}"
-            # 指定要查询的字段（子任务Key + 自定义字段）
-            fields = "key,customfield_10813,customfield_10487,customfield_10500"
-            params = {
-                "jql": jql,
-                "fields": fields,
-                "maxResults": 100  # 单个父任务的子任务上限
-            }
-
-            logger.info(f"查询父任务[{parent_key}]的子任务，JQL：{jql}")
-            # 发送API请求
             response = requests.get(
                 api_url,
                 params=params,
-                auth=HTTPBasicAuth(user_name, access_token)
+                auth=HTTPBasicAuth(user_name, access_token),
+                timeout=30
             )
             response.raise_for_status()
             data = response.json()
-            subtasks = data.get('issues', [])
-
-            if not subtasks:
-                logger.info(f"父任务[{parent_key}]未查询到子任务")
-                continue
-
-            # 解析子任务数据
-            for subtask in subtasks:
-                subtask_key = subtask["key"]
-                # 提取自定义字段（处理空值和数据类型）
-                renewal_duration = subtask["fields"].get("customfield_10813") or ""  # 续费时长（月）
-                id_value = subtask["fields"].get("customfield_10487") or ""  # ID
-                expire_time = subtask["fields"].get("customfield_10500") or ""  # 到期时间
-
-                # 格式化到期时间（如果是Jira的日期格式，保留原样）
-                if isinstance(expire_time, dict):
-                    expire_time = expire_time.get("iso8601", "")  # 兼容Jira日期字段格式
-
-                all_subtasks.append({
-                    "Issue Key": subtask_key,
-                    "PARENT_KEY": parent_key,
-                    "续费时长（月）": renewal_duration,
-                    "ID": id_value,
-                    "到期时间": expire_time
-                })
-                total_subtasks += 1
-
-            logger.info(f"父任务[{parent_key}]查询到{len(subtasks)}个子任务")
-
-        except requests.exceptions.HTTPError as e:
-            err_msg = f"查询父任务[{parent_key}]子任务时HTTP错误：{e}"
-            logger.error(f"{err_msg}，响应详情：{response.text if 'response' in locals() else '无'}")
-            print(err_msg)
-            continue  # 单个父任务失败不终止整体流程
         except Exception as e:
-            err_msg = f"查询父任务[{parent_key}]子任务时异常：{str(e)}"
+            err_msg = f"全量查询续费明细子任务失败：{str(e)}"
             logger.error(err_msg, exc_info=True)
             print(err_msg)
-            continue
+            # 去重依据查询失败时必须中止整条流水线（exit 1 会让 start.py 停止执行后续脚本），
+            # 否则创建脚本会拿到空/过期的去重集合，批量重复建单。
+            sys.exit(1)
 
-    # 7. 将子任务数据写入CSV文件
+        for subtask in data.get('issues', []):
+            subtask_key = subtask["key"]
+            # 提取自定义字段（处理空值和数据类型）
+            renewal_duration = subtask["fields"].get("customfield_10813") or ""  # 续费时长（月）
+            id_value = subtask["fields"].get("customfield_10487") or ""  # ID
+            expire_time = subtask["fields"].get("customfield_10500") or ""  # 到期时间
+            parent_key = (subtask["fields"].get("parent") or {}).get("key", "")  # 父任务Key
+
+            # 格式化到期时间（如果是Jira的日期格式，保留原样）
+            if isinstance(expire_time, dict):
+                expire_time = expire_time.get("iso8601", "")  # 兼容Jira日期字段格式
+
+            all_subtasks.append({
+                "Issue Key": subtask_key,
+                "PARENT_KEY": parent_key,
+                "续费时长（月）": renewal_duration,
+                "ID": id_value,
+                "到期时间": expire_time,
+            })
+
+        page_token = data.get("nextPageToken")
+        if not page_token:
+            break
+
+    # 漏标检查：平台字段为空的续费明细不应存在；有则告警（不写入CSV，不参与去重）
+    try:
+        _d = requests.get(api_url, params={"jql": 'type = "续费明细" AND "账号所属平台[dropdown]" IS EMPTY',
+                                           "fields": "key", "maxResults": 50},
+                          auth=HTTPBasicAuth(user_name, access_token), timeout=30)
+        _d.raise_for_status()
+        _untagged = [i["key"] for i in _d.json().get("issues", [])]
+        if _untagged:
+            logger.warning(f"发现{len(_untagged)}个未打平台字段的续费明细（未纳入去重CSV，请回填）: {_untagged[:20]}")
+        else:
+            logger.info("平台字段检查通过：无未打标的续费明细")
+    except Exception as e:
+        logger.warning(f"平台字段漏标检查失败（不影响主流程）: {e}")
+
+    total_subtasks = len(all_subtasks)
+    logger.info(f"全量查询完成，共 {total_subtasks} 个续费明细子任务")
+
+    # 5. 将子任务数据写入CSV文件（表头与旧版保持一致，下游脚本依赖这些列）
     if not all_subtasks:
         logger.warning("未查询到任何子任务数据，无需写入CSV")
         print("未查询到任何子任务数据")
@@ -199,8 +172,9 @@ def get_jira_subtasks():
             err_msg = f"写入子任务CSV文件失败：{str(e)}"
             logger.error(err_msg, exc_info=True)
             print(err_msg)
+            sys.exit(1)
 
-    # 8. 任务结束
+    # 6. 任务结束
     logger.info("Jira续费子任务数据查询流程结束")
     logger.info("=" * 50 + "\n")
 
