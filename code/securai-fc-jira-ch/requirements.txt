@@ -1,5 +1,0 @@
-# 阿里云BSS开放平台SDK（余额查询核心依赖）
-alibabacloud_bssopenapi20171214>=1.0.0
-# 阿里云SDK通用依赖（必装，支撑各产品SDK运行）
-alibabacloud_tea_openapi>=0.2.0
-alibabacloud_tea_util>=0.3.0
