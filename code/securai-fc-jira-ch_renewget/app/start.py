@@ -39,6 +39,7 @@ def task_logic():
         os.path.join(current_dir, "jira_get_renewal_issues.py"),
         os.path.join(current_dir, "jira_get_renewal_sub_issues.py"),
         os.path.join(current_dir, "jira_reset_renewal_endtime.py"),
+        os.path.join(current_dir, "jira_get_renewal_sub_issues.py"),
         os.path.join(current_dir, "jira_upstat_renewal_sbu_issues.py")
     ]
 

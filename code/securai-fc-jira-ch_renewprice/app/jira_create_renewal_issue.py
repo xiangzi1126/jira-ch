@@ -16,70 +16,29 @@ def clean_json_value(value):
     return str(value).strip()
 
 
-# 阿里云地域名 -> region id 映射
-# 背景：BSS DescribeInstanceBill 的 Region 字段返回中文地域名（如「华东2（上海）」），
-# Jira 字段 customfield_10488 统一存 region id；未命中的值原样保留。
-REGION_MAP = {
-    '华东1（杭州）': 'cn-hangzhou',
-    '华东2（上海）': 'cn-shanghai',
-    '华东5（南京）': 'cn-nanjing',
-    '华东6（福州）': 'cn-fuzhou',
-    '华北1（青岛）': 'cn-qingdao',
-    '华北2（北京）': 'cn-beijing',
-    '华北3（张家口）': 'cn-zhangjiakou',
-    '华北5（呼和浩特）': 'cn-huhehaote',
-    '华北6（乌兰察布）': 'cn-wulanchabu',
-    '华南1（深圳）': 'cn-shenzhen',
-    '华南2（河源）': 'cn-heyuan',
-    '华南3（广州）': 'cn-guangzhou',
-    '西南1（成都）': 'cn-chengdu',
-    '中国香港': 'cn-hongkong',
-    '日本（东京）': 'ap-northeast-1',
-    '日本（大阪）': 'ap-northeast-3',
-    '韩国（首尔）': 'ap-northeast-2',
-    '新加坡': 'ap-southeast-1',
-    '马来西亚（吉隆坡）': 'ap-southeast-3',
-    '印度尼西亚（雅加达）': 'ap-southeast-5',
-    '菲律宾（马尼拉）': 'ap-southeast-6',
-    '泰国（曼谷）': 'ap-southeast-7',
-    '印度（孟买）': 'ap-south-1',
-    '德国（法兰克福）': 'eu-central-1',
-    '英国（伦敦）': 'eu-west-1',
-    '美国（弗吉尼亚）': 'us-east-1',
-    '美国（硅谷）': 'us-west-1',
-    '阿联酋（迪拜）': 'me-east-1',
-    '沙特（利雅得）': 'me-central-1',
-}
-
-
-def normalize_region(value):
-    """中文地域名转 region id，未命中或空值原样返回"""
-    v = "" if pd.isna(value) or value is None else str(value).strip()
-    return REGION_MAP.get(v, v)
-
-
 def calc_renewal_duration(end_time_str):
     """
     根据资源到期时间计算续费时长（月）：
-    - 到期时间 < 28天 -> 1
-    - 到期时间 > 320天 -> 12
-    - 其余情况（含解析失败/为空）-> None（留空，不传该字段）
+    - 距今天数 > 320 天（年付 / 刚续过）-> 12
+    - 其余情况（<320 天 / 解析失败 / 为空）-> 1（默认按 1 个月续）
+
+    2026-12-03 变更：原来"28~320 天"和"解析失败"返回 None，表示不传该字段（Jira 上留空）。
+    但下游询价脚本（aliyun_get_*_renewal_price.py）读不到值时一律兜底成 PriceUnit=Month, Period=1，
+    所以留空与填 1 的实际询价结果相同；改成显式返回 1 后，Jira 上不再出现空白，也不再依赖下游兜底。
     """
     if not end_time_str:
-        return None
+        return 1
     try:
         # 兼容阿里云 ISO 8601 格式，如 '2026-06-09T00:00:00Z'
         clean_time_str = end_time_str.replace('Z', '').replace('T', ' ')[:19]
         end_time_dt = datetime.strptime(clean_time_str, '%Y-%m-%d %H:%M:%S')
     except (ValueError, TypeError):
-        return None
+        return 1
 
     days_remaining = (end_time_dt - datetime.now()).days
-    if days_remaining < 28:
-        return 1
     if days_remaining > 320:
         return 12
-    return None
+    return 1
 
 
 def init_logger():
@@ -231,6 +190,14 @@ class JiraRenewalDataLoader:
             general_file,
             usecols=['资源id', '资源名称', '资源类型', '资源所在地域', '标签']
         ).drop_duplicates(subset=['资源id'])
+
+        # 防御：丢弃通用账单中的「地域」列（若存在），
+        # 确保 customfield_10488 的地域只来自 aliyun_renewal_bill_{上月}.csv，
+        # 避免合并时列名撞车生成 地域_x/地域_y 导致 row['地域'] KeyError
+        if '地域' in gen_df.columns:
+            gen_df = gen_df.drop(columns=['地域'])
+            self.logger.info("通用账单含「地域」列，已丢弃（地域统一取自续费账单）")
+
         self.logger.info(f"通用账单加载成功，去重后记录数：{len(gen_df)}")
         return gen_df
 
@@ -334,8 +301,7 @@ class JiraRenewalDataLoader:
                 final_df[col] = ""
         final_df['标签'] = final_df['标签'].fillna("").astype(str).str.strip()
         final_df['资源名称'] = final_df['资源名称'].fillna("").astype(str).str.strip()
-        # 地域标准化：中文地域名统一转为 region id（未命中原样保留）
-        final_df['地域'] = final_df['地域'].map(normalize_region)
+        # 地域：原样使用 aliyun_renewal_bill_{上月}.csv 的「地域」列，不做任何转换
         final_df = final_df.reset_index(drop=True)
 
         self.logger.info(f"数据处理完成，最终有效记录数：{len(final_df)}（全部保留）")
@@ -544,15 +510,14 @@ class JiraRenewalMain:
                         "customfield_10918": clean_json_value(row['产品代码']),
                         # 核心修改3：customfield_10485改为customfield_10920，值为产品类型
                         "customfield_10920": clean_json_value(row['产品类型']),
-                        # 核心修改4：customfield_10488的值改为地域（原资源所在地域）
+                        # 核心修改4：customfield_10488 的值取 aliyun_renewal_bill_{上月}.csv 的「地域」列（原样，不转换）
                         "customfield_10488": clean_json_value(row['地域']),
                         # 新增：customfield_11170（续费方式：自动续费/手动续费/不续费）
                         "customfield_11170": clean_json_value(row['续费方式'])
                     }
                 }
-                # 续费时长（月）：数字字段，仅在有值时写入，留空则不传
-                if renewal_duration is not None:
-                    sub_payload["fields"]["customfield_10813"] = renewal_duration
+                # 续费时长（月）：calc_renewal_duration 现在总会返回值（默认 1），不再有"留空不传"的分支
+                sub_payload["fields"]["customfield_10813"] = renewal_duration
 
                 # 平台字段：继承父任务，供JQL按平台过滤
                 if parent_platform:

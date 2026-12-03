@@ -121,7 +121,7 @@ def task_logic():
             os.path.join(current_dir, "aliyun_get_pconn_renewal_price.py"),
             os.path.join(current_dir, "aliyun_get_bastionhost_renewal_price.py"),
             os.path.join(current_dir, "aliyun_patch_missing_price.py"),
-            os.path.join(current_dir, "jira_upstat_confirm_balance_issue.py")
+        #    os.path.join(current_dir, "jira_upstat_confirm_balance_issue.py")
         ]
     else:
         # 本月无确认余额工单 → 走创建流程
@@ -155,7 +155,7 @@ def task_logic():
             os.path.join(current_dir, "aliyun_get_pconn_renewal_price.py"),
             os.path.join(current_dir, "aliyun_get_bastionhost_renewal_price.py"),
             os.path.join(current_dir, "aliyun_patch_missing_price.py"),
-            os.path.join(current_dir, "jira_create_confirm_balance_issue.py")
+        #    os.path.join(current_dir, "jira_create_confirm_balance_issue.py")
         ]
 
     for script in scripts_to_run:

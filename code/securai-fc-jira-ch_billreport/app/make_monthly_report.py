@@ -431,7 +431,7 @@ def main():
                 ROW_OFFSET = 25  # 行偏移：原行号 +25 = 目标行号（5+25=30，27+25=52）
                 COL_OFFSET = 3  # 列偏移：原列号 +3 = 目标列号（A(1)+3=D(4)，AH(34)+3=AK(37)）
 
-                # 2. 生成滚动12个月的时间列表（13个月前 → 上个月，共12个月）
+                # 2. 生成滚动12个月的时间列表（11个月前 → 上个月，共12个月）
                 start_month_date = target_date - relativedelta(months=11)
                 month_list = []
                 for i in range(12):

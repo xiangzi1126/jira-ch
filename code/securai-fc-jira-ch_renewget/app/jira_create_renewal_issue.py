@@ -19,25 +19,26 @@ def clean_json_value(value):
 def calc_renewal_duration(end_time_str):
     """
     根据资源到期时间计算续费时长（月）：
-    - 到期时间 < 28天 -> 1
-    - 到期时间 > 320天 -> 12
-    - 其余情况（含解析失败/为空）-> None（留空，不传该字段）
+    - 距今天数 > 320 天（年付 / 刚续过）-> 12
+    - 其余情况（<320 天 / 解析失败 / 为空）-> 1（默认按 1 个月续）
+
+    2026-12-03 变更：原来"28~320 天"和"解析失败"返回 None，表示不传该字段（Jira 上留空）。
+    但下游询价脚本（aliyun_get_*_renewal_price.py）读不到值时一律兜底成 PriceUnit=Month, Period=1，
+    所以留空与填 1 的实际询价结果相同；改成显式返回 1 后，Jira 上不再出现空白，也不再依赖下游兜底。
     """
     if not end_time_str:
-        return None
+        return 1
     try:
         # 兼容阿里云 ISO 8601 格式，如 '2026-06-09T00:00:00Z'
         clean_time_str = end_time_str.replace('Z', '').replace('T', ' ')[:19]
         end_time_dt = datetime.strptime(clean_time_str, '%Y-%m-%d %H:%M:%S')
     except (ValueError, TypeError):
-        return None
+        return 1
 
     days_remaining = (end_time_dt - datetime.now()).days
-    if days_remaining < 28:
-        return 1
     if days_remaining > 320:
         return 12
-    return None
+    return 1
 
 
 def init_logger():
@@ -515,9 +516,8 @@ class JiraRenewalMain:
                         "customfield_11170": clean_json_value(row['续费方式'])
                     }
                 }
-                # 续费时长（月）：数字字段，仅在有值时写入，留空则不传
-                if renewal_duration is not None:
-                    sub_payload["fields"]["customfield_10813"] = renewal_duration
+                # 续费时长（月）：calc_renewal_duration 现在总会返回值（默认 1），不再有"留空不传"的分支
+                sub_payload["fields"]["customfield_10813"] = renewal_duration
 
                 # 平台字段：继承父任务，供JQL按平台过滤
                 if parent_platform:

@@ -31,7 +31,7 @@ def task_logic():
 
     scripts_to_run = [
         os.path.join(current_dir, "jira_get_need_renewal.py"),
-        os.path.join(current_dir, "jira_renewal_resources.py"),
+    #    os.path.join(current_dir, "jira_renewal_resources.py"),
         os.path.join(current_dir, "jira_upstat_renewaldone_sbu_issues.py")
     ]
 

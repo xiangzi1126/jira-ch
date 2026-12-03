@@ -104,7 +104,7 @@ def main():
         last_month_year = target_date.year
         last_month = target_date.month
         end_period = f"{last_month_year}-{last_month:02d}"
-        # 12个月滑动窗口起始：13个月前
+        # 账单文件筛选起点：12个月前（含首尾共13个月；注意与月报只填12行的口径不同）
         start_date = target_date - relativedelta(months=12)
         start_period = f"{start_date.year}-{start_date.month:02d}"
 
@@ -315,7 +315,7 @@ def main():
                 logger.debug("【総評】账号基础信息填充完成")
 
                 # 3. 12个月滑动数据填充（D27-AK49）
-                # 生成12个月周期：13个月前 → 上个月
+                # 生成12个月周期：11个月前 → 上个月
                 month_list = []
                 for i in range(12, 0, -1):
                     dt = target_date - relativedelta(months=i - 1)
