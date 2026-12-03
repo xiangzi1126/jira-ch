@@ -1,0 +1,11 @@
+﻿资源ID,Issue Key,平台,账号,状态,父任务,地域,续费时长（月）
+sas_cspm_dp_cn-5ca4wqdkc000a,SECURAI-164,阿里中国,skyarch@skyarch.cn,等待分配,SECURAI-35,,1.0
+sas_cspm_dp_cn-5ca4wqdkc000a,SECURAI-151,阿里中国,skyarch@skyarch.cn,等待分配,SECURAI-35,,1.0
+sas_service_dp_cn-5ca4wqdkc000a,SECURAI-163,阿里中国,skyarch@skyarch.cn,等待分配,SECURAI-35,,1.0
+sas_service_dp_cn-5ca4wqdkc000a,SECURAI-150,阿里中国,skyarch@skyarch.cn,等待分配,SECURAI-35,,1.0
+sas_viruspackage_dp_cn-5ca4wqdkc000a,SECURAI-162,阿里中国,skyarch@skyarch.cn,等待分配,SECURAI-35,,1.0
+sas_viruspackage_dp_cn-5ca4wqdkc000a,SECURAI-104,阿里中国,skyarch@skyarch.cn,等待分配,SECURAI-35,,1.0
+sas_vul_dp_cn-5ca4wqdkc000a,SECURAI-161,阿里中国,skyarch@skyarch.cn,等待分配,SECURAI-35,,1.0
+sas_vul_dp_cn-5ca4wqdkc000a,SECURAI-103,阿里中国,skyarch@skyarch.cn,等待分配,SECURAI-35,,1.0
+package_vulcspmvirbac_cn-n48kqjwegzcv,SECURAI-160,阿里中国,skyarch@skyarch.cn,等待分配,SECURAI-35,,1.0
+package_vulcspmvirbac_cn-n48kqjwegzcv,SECURAI-102,阿里中国,skyarch@skyarch.cn,等待分配,SECURAI-35,,1.0
